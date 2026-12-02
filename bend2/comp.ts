@@ -3192,8 +3192,7 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
         return die("the zig target does not handle a closure application yet");
       }
       if (m.k !== null) {
-        return `${name_id("bend_", m.k)}(${m.xs.map((a) =>
-          zig_expr(sc, a)).join(", ")})`;
+        return zig_call(sc, m.k, m.xs);
       }
       if (m.t.$ === "Ref" && OPERATIONS[m.t.k] !== undefined) {
         return die(`the zig target does not handle the intrinsic ${m.t.k} yet`);
@@ -3213,12 +3212,17 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
           return `Term{ .f32 = f32_from_bits(${u}) }`;
         }
       }
-      if (x.k === "Nat") {
+      if (x.k === "Nat" || x.k === "Succ" || x.k === "Zero") {
         const [b, n] = nat_peel(x);
         if (b === null) {
           return `Term{ .nat = ${n} }`;
         }
-        return die("the zig target does not handle a computed Nat constructor yet");
+        if (x.k === "Nat") {
+          return die("the zig target does not handle a computed Nat constructor yet");
+        }
+        // a computed Nat is a u64 here, so Succ{acc} is acc plus one
+        const e = zig_nest(zig_expr(sc, b), 4);
+        return `Term{ .nat = ${e}.nat + ${n} }`;
       }
       const flds = ctr_flds(x).map((f) => zig_expr(sc, f));
       const fs = flds.length === 0 ? "&.{}" : flds.length === 1
@@ -3257,7 +3261,9 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
       }
       return die(`the zig target does not handle a ${x.k} literal yet`);
     }
-    case "Mat":
+    case "Mat": {
+      return die("the zig target does not handle a match outside a tail position yet");
+    }
     case "Lam":
     case "Efq": {
       return die(`the zig target does not handle ${x.$} yet`);
@@ -3268,6 +3274,166 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
   }
 }
 
+// zig_call is a direct call. A def in a tail cycle takes its cycle's widest
+// arity, one slot per loop variable as js_def gives one per $i, so a call to a
+// narrower def in the same cycle pads with a unit.
+function zig_call(sc: Scope, k: Name, args: HTerm[]): string {
+  const xs = args.map((a) => zig_expr(sc, a));
+  const loop = loop_of(k);
+  if (loop.length > 0) {
+    const arity = Math.max(...loop.map((d) => fun_of(d).live.length));
+    while (xs.length < arity) {
+      xs.push("Term{ .unit = {} }");
+    }
+  }
+  return `${name_id("bend_", k)}(${xs.join(", ")})`;
+}
+
+// A tail cycle's loop context: the cycle, this def's arm of the $pc switch,
+// the loop variable of each argument slot, and which slots a tail call assigns.
+type ZigLoop = {
+  loop: Name[];
+  at: number;
+  pc: boolean;
+  vars: string[];
+  assigned: Set<number>;
+};
+
+let ZIG_UID = 0;
+
+// zig_open binds a let's values to Zig constants, as js_open does, and hands
+// back the let's body. It is the tail-position form; zig_expr has the block
+// form for a let inside an expression.
+function zig_open(sc: Scope, x: Of<"Let">, out: string[]): HTerm {
+  const o = term_open(x);
+  let_live(x).forEach((on, j) => {
+    if (!on) {
+      FL.names.set(o.ps[j].i, "Term{ .unit = {} }");
+      return;
+    }
+    const n = name_local(sc, o.ps[j].k);
+    out.push(`const ${n} = ${zig_nest(zig_expr(sc, x.v[j]), 4)};`);
+    FL.names.set(o.ps[j].i, n);
+  });
+  return o.b;
+}
+
+// zig_func walks a def body, or a match arm, in tail position, as js_func
+// does: a Lam binds the next argument slot, a Mat scrutinizes the first one,
+// and the term left over is either a return or a tail jump inside the loop.
+// The argument slots are threaded exactly as js_func threads them, because a
+// match's scrutinee is its first slot.
+function zig_func(sc: Scope, tm: HTerm, ty0: HTerm | null, args: string[],
+  lc: ZigLoop | null, out: string[]): void {
+  const [x, ty] = ty_peel(tm, ty0);
+  if (mat_head(x)) {
+    if (args.length === 0) {
+      die("the zig target does not handle a match with no scrutinee slot yet");
+    }
+    return zig_match(sc, x, ty, args, lc, out);
+  }
+  if (args.length === 0 && fun_live(x, ty)) {
+    return void out.push(`return ${zig_expr(sc, x, ty)};`);
+  }
+  if (x.$ === "Lam") {
+    const all = ty_all(ty);
+    const [e, ...rest] = all.q.$ !== "None" ? args : ["", ...args];
+    const o = term_open(x);
+    const k = e !== "" && FL.locals.has(e) ? e : name_local(sc, x.k);
+    FL.names.set(o.ps[0].i, k);
+    if (e !== "" && k !== e && rest_use([o.b], o.ps[0]) > 0) {
+      out.push(`const ${k} = ${e};`);
+    }
+    return zig_func(sc, o.b, all.B(o.ps[0]), rest, lc, out);
+  }
+  if (x.$ === "Let" || args.length > 0) {
+    return zig_func(sc, x.$ === "Let" ? zig_open(sc, x, out)
+      : term_eta(x, ty!, 1), ty, args, lc, out);
+  }
+  const ck = term_spine(x);
+  if (ck.k !== null) {
+    memo(FL.tails, sc.seg.def, () => new Set()).add(ck.k);
+  }
+  const at = lc === null || ck.k === null ? -1 : lc.loop.indexOf(ck.k);
+  if (at >= 0 && lc !== null) {
+    ck.xs.forEach((a, i) => {
+      lc.assigned.add(i);
+      out.push(`${lc.vars[i]} = ${zig_expr(sc, a)};`);
+    });
+    if (lc.pc) {
+      out.push(`pc = ${at};`);
+    }
+    return void out.push("continue;");
+  }
+  out.push(`return ${zig_expr(sc, x, ty)};`);
+}
+
+// zig_match prints a Mat as a switch on the scrutinee's tag, one arm per case,
+// binding the arm's fields. The scrutinee is the match's first argument slot,
+// as in js_match. Each arm is walked in tail position, so an arm that tail
+// calls inside the loop continues it instead of returning.
+function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
+  lc: ZigLoop | null, out: string[]): void {
+  if (x.$ === "Efq") {
+    return void out.push("unreachable;");
+  }
+  const s = args[0];
+  const self = probe(s);
+  const { adt, rows } = mat_rows(sc, x, ty, self);
+  if (adt.k === "IO.OP") {
+    return die("the zig target does not handle effects yet");
+  }
+  const rest = args.slice(1);
+  const arm = (h: HTerm, fs: string[]): string => {
+    const lines: string[] = [];
+    const fx = { ...sc, fresh: new Map() };
+    zig_func(fx, h, null, [...fs, ...rest], lc, lines);
+    return lines.join("\n");
+  };
+  if (rows !== null) {
+    if (adt.k !== "Nat" && adt.k !== "U32" && adt.k !== "F32") {
+      return die(`the zig target does not handle a ${adt.k} match yet`);
+    }
+    const word = adt.k === "Nat" ? `${s}.nat`
+      : adt.k === "F32" ? `f32_bits(${s}.f32)` : `${s}.u32`;
+    const chain = rows.map(([h, bits, val, flds]) => {
+      const cond = bits >= 32 ? `${word} == ${val}`
+        : bits > 0 ? `(${word} & ${2 ** bits - 1}) == ${val}` : null;
+      const fs = adt.k === "Nat"
+        ? [`Term{ .nat = ${word} - ${val} }`].slice(0, flds) : [];
+      return [cond, arm(h, fs)] as [string | null, string];
+    });
+    const last = chain.pop()!;
+    if (last[0] !== null) {
+      die("the zig target does not handle a match with no default arm yet");
+    }
+    let text = `else {\n${zig_lines(last[1], 4)}\n}`;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const [cond, body] = chain[i];
+      text = `if (${cond}) {\n${zig_lines(body, 4)}\n} ${text}`;
+    }
+    return void out.push(text);
+  }
+  const arms = mat_ctrs(x, adt);
+  const prongs = arms.map(([k, h]) => {
+    if (k === "" || k === "_") {
+      return `    else => {\n${zig_lines(arm(h, []), 8)}\n    },`;
+    }
+    const n = ctr_live(FL.book.ctrs[k]).length;
+    const fs = [...Array(n).keys()].map((j) => `${s}.ctr.flds[${j}]`);
+    return `    ${zig_tag(k)} => {\n${zig_lines(arm(h, fs), 8)}\n    },`;
+  });
+  if (arms.every(([k]) => k !== "" && k !== "_")) {
+    prongs.push("    else => unreachable,");
+  }
+  out.push(`switch (${s}.ctr.tag) {\n${prongs.join("\n")}\n}`);
+}
+
+// zig_def prints one pub fn per def, Term in and Term out. A def in a tail
+// cycle becomes the cycle's loop: loop_of groups the cycle (the same Tarjan
+// SCC js_def uses), one arm per def, $pc picking the arm when the cycle holds
+// more than one def. A tail call inside the cycle assigns the loop variables
+// and continues; anything else returns.
 function zig_def(k: Name, def: Bend.Def): string {
   if (OPERATIONS[k] !== undefined) {
     return die(`the zig target does not handle the intrinsic ${k} yet`);
@@ -3280,45 +3446,72 @@ function zig_def(k: Name, def: Bend.Def): string {
   }
   const sc = scope_new();
   sc.seg.def = k;
-  const { n, live, h } = fun_of(k);
-  const params = live.map(([, x]) => name_local(sc, x));
-  const sig = params.map((p) => `${p}: Term`).join(", ");
-  const doms = tele_unbind(def.T).doms.slice(0, n);
-  let body = term_strip(h!);
-  let pi = 0;
-  const livePs: [string, Of<"Var">][] = [];
-  for (const d of doms) {
-    if (body.$ !== "Lam") {
-      return die(`the zig target does not handle ${body.$} yet`);
-    }
-    const o = term_open(body);
-    if (dom_live(d)) {
-      const pn = params[pi++];
-      FL.names.set(o.ps[0].i, pn);
-      livePs.push([pn, o.ps[0]]);
-    } else {
-      FL.names.set(o.ps[0].i, "Term{ .unit = {} }");
-    }
-    body = term_strip(o.b);
+  const { live, h } = fun_of(k);
+  const loop = loop_of(k);
+  const fn = name_id("bend_", k);
+  const seen = (p: string, text: string) => new RegExp(`\\b${p}\\b`).test(text);
+  if (loop.length === 0) {
+    const params = live.map(([, x]) => name_local(sc, x));
+    const body: string[] = [];
+    zig_func(sc, h!, def.T, params, null, body);
+    const text = body.join("\n");
+    const disc = params.filter((p) => !seen(p, text)).map((p) => `_ = ${p};`);
+    const sig = params.map((p) => `${p}: Term`).join(", ");
+    return `pub fn ${fn}(${sig}) Term {\n`
+      + `${zig_lines([...disc, text].join("\n"), 4)}\n}`;
   }
-  const used = term_uses(body);
-  const uses = livePs.filter(([, p]) =>
-    (Bend.pmap_get(used, p.i) ?? 0) === 0)
-    .map(([p]) => `    _ = ${p};\n`).join("");
-  return `pub fn ${name_id("bend_", k)}(${sig}) Term {\n${uses}`
-    + `    return ${zig_nest(zig_expr(sc, body), 4)};\n}`;
+  const pc = loop.length > 1;
+  const arity = Math.max(...loop.map((d) => fun_of(d).live.length));
+  const params = [...Array(arity).keys()].map((j) => name_local(sc, "a" + j));
+  const vars = [...Array(arity).keys()].map((j) => `p${j}`);
+  const lc: ZigLoop = { loop, at: loop.indexOf(k), pc, vars,
+    assigned: new Set() };
+  const cases = loop.map((d, i) => {
+    const fx = { ...sc, fresh: new Map() };
+    const { live: dl, h: dh } = fun_of(d);
+    const ps = dl.map(([, x]) => name_local(fx, x));
+    const lines = ps.map((p, j) => `const ${p} = ${vars[j]};`);
+    zig_func(fx, dh!, tld_of(d).T, ps, lc, lines);
+    const text = lines.join("\n");
+    const disc = ps.filter((p) => !seen(p, text.slice(text.indexOf("\n") + 1)))
+      .map((p) => `_ = ${p};`);
+    return [...disc, text].join("\n");
+  });
+  const decls = vars.map((v, j) => lc.assigned.has(j)
+    ? `var ${v} = ${params[j]};` : `const ${v} = ${params[j]};`);
+  const inner = pc
+    ? `        switch (pc) {\n`
+      + `${cases.map((c, i) => `            ${i} => {\n${zig_lines(c, 16)}\n            },`).join("\n")}\n`
+      + `            else => unreachable,\n        }`
+    : zig_lines(cases[0], 8);
+  const pcv = pc ? `\n    var pc: usize = ${lc.at};` : "";
+  const sig = params.map((p) => `${p}: Term`).join(", ");
+  return `pub fn ${fn}(${sig}) Term {\n${zig_lines(decls.join("\n"), 4)}`
+    + `${pcv}\n    while (true) {\n${inner}\n    }\n}`;
 }
 
 // zig_lib prints the runtime first, then every live def, then a wasm entry
 // that returns the main def's value as a u32. The runtime is read from its
 // file at emit time, so the output is one self-contained source file.
+//
+// The trampoline is reachability-scoped exactly as js_lib scopes it: a def is
+// wrapped in run_loop only when its tail calls transitively reach CLO_APPLY.
+// No blanket wrap: a def whose tail calls stay inside its cycle is a $pc loop,
+// and one that leaves it is an ordinary call. Closure applications are Phase 5
+// (they die in zig_expr), so the set is empty in this slice; if it ever is not,
+// the def dies by name rather than being wrapped blind.
 export function zig_lib(book: Bend.Book): string {
   FL = file_new(book, "zig");
   if (FL.tgt !== "zig") {
     die("zig_lib must emit the zig target");
   }
   file_book(["main"]);
-  const defs = done_defs(fun_runs).map(([k, def]) => zig_def(k, def));
+  ZIG_UID = 0;
+  const jumps = graph_close(new Set([CLO_APPLY]), [...FL.tails]
+    .flatMap(([k, ts]) => [...ts].map((t) => [t, k])));
+  const defs = done_defs(fun_runs).map(([k, def]) => jumps.has(k)
+    ? die(`the zig target does not handle a def whose tail calls reach a`
+      + ` closure application yet: ${k}`) : zig_def(k, def));
   const main = name_id("bend_", "main");
   const runtime = fs.readFileSync(new URL("./zig/runtime.zig", import.meta.url),
     "utf8");
@@ -3328,6 +3521,7 @@ export function zig_lib(book: Bend.Book): string {
     + `    const v = ${main}();\n`
     + `    return switch (v) {\n`
     + `        .u32 => |n| n,\n`
+    + `        .nat => |n| @as(u32, @truncate(n)),\n`
     + `        else => 0,\n`
     + `    };\n}\n\n`
     + `comptime {\n    @export(&bend_entry, .{ .name = "main" });\n}\n`;
