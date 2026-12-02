@@ -1185,10 +1185,6 @@ function arg_key(k: Name, i: number): string {
 }
 
 function file_new(book: Bend.Book, tgt: Tgt) {
-  // There is no zig_* emitter yet: refuse the lane instead of emitting C.
-  if (tgt === "zig") {
-    die("the zig target is not wired yet: there is no zig_* emitter");
-  }
   PROBES.length = 1;
   return {
     book,
@@ -2711,9 +2707,6 @@ const ID_C = RegExp(ID_WORDS.source.replace(".", "[^\\r\\n]"), "gu");
 const ID_ZIG = ID_C;
 
 function c_ids(src: string, m = "", use?: (p: string, k: Name) => void): string {
-  if (is_zig()) {
-    die(`the ${FL.tgt} target has no id splicer yet`);
-  }
   return src.replace(is_js() ? ID_WORDS : is_zig() ? ID_ZIG : ID_C, (t, p, k, at) => {
     // '#' starts a private JS name; C's ## may paste an ID macro.
     if (!p || ((is_js() || is_zig()) && src[at - 1] === "#")) {
@@ -2733,9 +2726,6 @@ function c_ids(src: string, m = "", use?: (p: string, k: Name) => void): string 
 }
 
 function effect_src(k: Name, tld: Bend.Def & { i: string[] }): void {
-  if (is_zig()) {
-    die(`the ${FL.tgt} target cannot import a foreign def yet`);
-  }
   const miss = is_js() ? "a foreign def without a .js import: "
     : is_zig() ? "a foreign def without a .zig import: " : "no .c import: ";
   const path = fs.realpathSync(tld.i.find((x) =>
@@ -3153,6 +3143,194 @@ function js_def(k: Name, def: Bend.Def): void {
       }));
   });
   file_push(sc, "");
+}
+
+// Zig
+// ---
+
+// A Zig string literal, with non-ASCII code points escaped so the output does
+// not depend on the source file's encoding.
+function zig_text(s: string): string {
+  let out = '"';
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    out += ch === '"' ? '\\"' : ch === "\\" ? "\\\\"
+      : ch === "\n" ? "\\n" : ch === "\r" ? "\\r"
+      : ch === "\t" ? "\\t" : c >= 0x20 && c < 0x7f ? ch
+      : `\\u{${c.toString(16)}}`;
+  }
+  return out + '"';
+}
+
+function zig_tag(k: Name): number {
+  return Object.keys(FL.book.ctrs).indexOf(k) + 1;
+}
+
+function zig_nest(s: string, n: number): string {
+  return s.replace(/\n/g, "\n" + " ".repeat(n));
+}
+
+function zig_lines(s: string, n: number): string {
+  const pad = " ".repeat(n);
+  return s.split("\n").map((l) => pad + l).join("\n");
+}
+
+// zig_expr walks the checked term graph and prints a Zig expression. There is
+// no stack layout here: every value is a Term, so a let is a block and a call
+// is a call. Anything outside this slice dies by name instead of emitting
+// something that happens to compile.
+function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
+  const [x, ty] = ty_peel(tm, ty0);
+  switch (x.$) {
+    case "Var": {
+      return FL.names.get(x.i) ?? x.k;
+    }
+    case "Ref":
+    case "App": {
+      const m = term_spine(x);
+      if (m.k === CLO_APPLY) {
+        return die("the zig target does not handle a closure application yet");
+      }
+      if (m.k !== null) {
+        return `${name_id("bend_", m.k)}(${m.xs.map((a) =>
+          zig_expr(sc, a)).join(", ")})`;
+      }
+      if (m.t.$ === "Ref" && OPERATIONS[m.t.k] !== undefined) {
+        return die(`the zig target does not handle the intrinsic ${m.t.k} yet`);
+      }
+      return die("the zig target does not handle a partial application yet");
+    }
+    case "Ctr": {
+      if (x.k === "U32") {
+        const u = Bend.u32_from_term(x, "U32");
+        if (u !== null) {
+          return `Term{ .u32 = ${u} }`;
+        }
+      }
+      if (x.k === "F32") {
+        const u = Bend.u32_from_term(x, "F32");
+        if (u !== null) {
+          return `Term{ .f32 = f32_from_bits(${u}) }`;
+        }
+      }
+      if (x.k === "Nat") {
+        const [b, n] = nat_peel(x);
+        if (b === null) {
+          return `Term{ .nat = ${n} }`;
+        }
+        return die("the zig target does not handle a computed Nat constructor yet");
+      }
+      const flds = ctr_flds(x).map((f) => zig_expr(sc, f));
+      const fs = flds.length === 0 ? "&.{}" : flds.length === 1
+        ? `&.{${flds[0]}}` : `&.{ ${flds.join(", ")} }`;
+      return `Term{ .ctr = &.{ .tag = ${zig_tag(x.k)}, .flds = ${fs} } }`;
+    }
+    case "Let": {
+      const o = term_open(x);
+      const live = let_live(x);
+      const ns = o.ps.map((p) => name_local(sc, p.k));
+      const decls: string[] = [];
+      o.ps.forEach((p, j) => {
+        const v = live[j] ? zig_expr(sc, x.v[j]) : null;
+        if (v !== null) {
+          decls.push(`const ${ns[j]} = ${zig_nest(v, 4)};`);
+        }
+        FL.names.set(p.i, live[j] ? ns[j] : "Term{ .unit = {} }");
+      });
+      const b = zig_nest(zig_expr(sc, o.b, ty), 4);
+      return decls.length === 0 ? b
+        : `blk: {\n${decls.map((l) => zig_lines(l, 4)).join("\n")}\n`
+          + `    break :blk ${b};\n}`;
+    }
+    case "Lit": {
+      if (x.k === "U32") {
+        return `Term{ .u32 = ${x.v} }`;
+      }
+      if (x.k === "Nat") {
+        return `Term{ .nat = ${x.v} }`;
+      }
+      if (x.k === "F32") {
+        return `Term{ .f32 = f32_from_bits(${x.v}) }`;
+      }
+      if (x.k === "String") {
+        return `Term{ .str = ${zig_text(x.v as string)} }`;
+      }
+      return die(`the zig target does not handle a ${x.k} literal yet`);
+    }
+    case "Mat":
+    case "Lam":
+    case "Efq": {
+      return die(`the zig target does not handle ${x.$} yet`);
+    }
+    default: {
+      return die(`the zig target does not handle ${x.$} yet`);
+    }
+  }
+}
+
+function zig_def(k: Name, def: Bend.Def): string {
+  if (OPERATIONS[k] !== undefined) {
+    return die(`the zig target does not handle the intrinsic ${k} yet`);
+  }
+  if (intr_of(k)) {
+    return "";
+  }
+  if (def_foreign(def)) {
+    return die("the zig target does not handle a foreign def yet");
+  }
+  const sc = scope_new();
+  sc.seg.def = k;
+  const { n, live, h } = fun_of(k);
+  const params = live.map(([, x]) => name_local(sc, x));
+  const sig = params.map((p) => `${p}: Term`).join(", ");
+  const doms = tele_unbind(def.T).doms.slice(0, n);
+  let body = term_strip(h!);
+  let pi = 0;
+  const livePs: [string, Of<"Var">][] = [];
+  for (const d of doms) {
+    if (body.$ !== "Lam") {
+      return die(`the zig target does not handle ${body.$} yet`);
+    }
+    const o = term_open(body);
+    if (dom_live(d)) {
+      const pn = params[pi++];
+      FL.names.set(o.ps[0].i, pn);
+      livePs.push([pn, o.ps[0]]);
+    } else {
+      FL.names.set(o.ps[0].i, "Term{ .unit = {} }");
+    }
+    body = term_strip(o.b);
+  }
+  const used = term_uses(body);
+  const uses = livePs.filter(([, p]) =>
+    (Bend.pmap_get(used, p.i) ?? 0) === 0)
+    .map(([p]) => `    _ = ${p};\n`).join("");
+  return `pub fn ${name_id("bend_", k)}(${sig}) Term {\n${uses}`
+    + `    return ${zig_nest(zig_expr(sc, body), 4)};\n}`;
+}
+
+// zig_lib prints the runtime first, then every live def, then a wasm entry
+// that returns the main def's value as a u32. The runtime is read from its
+// file at emit time, so the output is one self-contained source file.
+export function zig_lib(book: Bend.Book): string {
+  FL = file_new(book, "zig");
+  if (FL.tgt !== "zig") {
+    die("zig_lib must emit the zig target");
+  }
+  file_book(["main"]);
+  const defs = done_defs(fun_runs).map(([k, def]) => zig_def(k, def));
+  const main = name_id("bend_", "main");
+  const runtime = fs.readFileSync(new URL("./zig/runtime.zig", import.meta.url),
+    "utf8");
+  PROBES.length = 1;
+  return `${runtime}\n// Program\n// =======\n\n${defs.join("\n\n")}\n\n`
+    + `fn bend_entry() callconv(.c) u32 {\n`
+    + `    const v = ${main}();\n`
+    + `    return switch (v) {\n`
+    + `        .u32 => |n| n,\n`
+    + `        else => 0,\n`
+    + `    };\n}\n\n`
+    + `comptime {\n    @export(&bend_entry, .{ .name = "main" });\n}\n`;
 }
 
 // Across a host edge a Nat comes in as a number nat_in checks; text gets
