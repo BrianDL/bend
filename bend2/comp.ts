@@ -78,7 +78,9 @@ type Open = { ps: Of<"Var">[]; b: HTerm };
 
 type Cell = number | boolean;
 
-type Intr = { C?: string | string[] | null; JS?: string };
+// C may be null: the op exists on this target but has no inline template of
+// its own. ZIG is the same, so availability is field presence, not truthiness.
+type Intr = { C?: string | string[] | null; JS?: string; ZIG?: string | null };
 
 type Dom = [Bend.Quant, Name, HTerm];
 
@@ -291,7 +293,33 @@ export const PROBES: Of<"Var">[] = [];
 
 const DUMMY = probe("~");
 
+// Tgt
+// ===
+
+// The lane a File is emitted for. Every lane question goes through is_c(),
+// is_js() and is_zig() below, so FL.tgt is read in one style:
+//   FL.tgt === "c"    the C emitter, written by compile_book
+//   FL.tgt === "js"   the JS emitter, written by js_lib and js_book
+//   FL.tgt === "zig"  reserved: there is no zig_* emitter yet, so every zig
+//                     arm dies instead of falling back to the C form
+export type Tgt = "c" | "js" | "zig";
+
+// The extension a lane resolves a foreign import through.
+const TGT_EXT: Record<Tgt, string> = { c: ".c", js: ".js", zig: ".zig" };
+
 let FL: File;
+
+function is_c(): boolean {
+  return FL.tgt === "c";
+}
+
+function is_js(): boolean {
+  return FL.tgt === "js";
+}
+
+function is_zig(): boolean {
+  return FL.tgt === "zig";
+}
 
 // Name
 // ====
@@ -544,15 +572,33 @@ function dom_live([q]: Dom): boolean {
 // Intr
 // ====
 
+// The targets a name is considered on: the lane being emitted. The name is
+// passed so Phase 3 can narrow this per def, once a def may declare zig only.
+function targets(name: Name): Tgt[] {
+  void name;
+  return [FL.tgt];
+}
+
+// An op is available on a target when that target's field is present: C is
+// null for an op that exists with no inline template, so presence, not truth,
+// decides. ZIG is null the same way.
+function has(t: Tgt, it: Intr): boolean {
+  return t === "c" ? it.C !== undefined
+    : t === "js" ? it.JS !== undefined
+    : it.ZIG !== undefined;
+}
+
 function intr_of(k: Name): Intr | undefined {
   const tld = tld_of(k);
-  const it = tld?.$ === "Def" && tld.i === undefined && tld.b && OPERATIONS[k];
-  return it && (FL.js ? it.JS : it.C !== undefined) ? it : undefined;
+  const it = tld?.$ === "Def" && tld.i === undefined && tld.b
+    ? OPERATIONS[k] : undefined;
+  return it && targets(k).some((t) => has(t, it)) ? it : undefined;
 }
 
 function op_bare(t: HTerm): boolean {
   const s = term_strip(t);
-  return s.$ === "Var" || term_const(s) && !(FL.js && s.$ === "Ctr"
+  return s.$ === "Var" || term_const(s) && !((is_js() || is_zig())
+    && s.$ === "Ctr"
     && (s.k in OPTIMIZED.Array || Bend.u32_from_term(s, "F32")! >= 2 ** 31));
 }
 
@@ -1138,11 +1184,15 @@ function arg_key(k: Name, i: number): string {
   return k + "~" + i;
 }
 
-function file_new(book: Bend.Book, js: boolean) {
+function file_new(book: Bend.Book, tgt: Tgt) {
+  // There is no zig_* emitter yet: refuse the lane instead of emitting C.
+  if (tgt === "zig") {
+    die("the zig target is not wired yet: there is no zig_* emitter");
+  }
   PROBES.length = 1;
   return {
     book,
-    js,
+    tgt,
     bangs: new Set<Name>(),
     sites: new Map<Name, number>(),
     srcs: new Map<Name, Set<Name> | null>(),
@@ -1216,7 +1266,7 @@ function file_book(roots: Name[]): void {
   for (const d of FL.srcs.keys()) {
     const tld = tld_of(d);
     // ty_srcs only finds ADTs, and only the C lane reads those
-    if (!FL.js) {
+    if (is_c()) {
       for (const x of tld?.$ === "ADT" ? tld.c : tld ? [tld] : []) {
         ty_srcs(x.T);
       }
@@ -1717,7 +1767,7 @@ function unit_emit(u: Unit): void {
 
 function main_pure(book: Bend.Book, whole = false): Bend.Book {
   const main = book.tlds.main;
-  FL = file_new(book, whole);
+  FL = file_new(book, whole ? "js" : "c");
   file_owned();
   if (!book.tlds.IO) {
     die("a build needs import Base");
@@ -1971,7 +2021,8 @@ function emit_hold(sc: Scope, exprs: string[], k: string,
   ks?: Kind[]): string[] {
   return exprs.map((ex, i) => {
     const al = name_local(sc, k);
-    file_push(sc, `${FL.js ? "const" : lay_c(ks?.[i] ?? "w64")} ${al} = ${ex};`);
+    file_push(sc, `${is_js() || is_zig() ? "const"
+      : lay_c(ks?.[i] ?? "w64")} ${al} = ${ex};`);
     return al;
   });
 }
@@ -2527,6 +2578,10 @@ function row_val(sc: Scope, s: HTerm, ty: HTerm | null): Cell | null {
   }
   const m = term_spine(s);
   const js = m.t.$ === "Ref" ? intr_of(m.t.k)?.JS : undefined;
+  // a zig row has no folder of its own yet: never run the JS one for it
+  if (is_zig() && js !== undefined) {
+    die(`the ${FL.tgt} target has no row folder yet`);
+  }
   const xs = m.args.map((a) => row_val(sc, row_term(sc, a), null));
   // an op's JS runs here if it calls nothing past EXACT
   return js === undefined || xs.includes(null)
@@ -2542,9 +2597,11 @@ function emit_tab(sc: Scope, cells: HTerm[] | null, ty: HTerm,
     return null;
   }
   const k = ty_adt(ty)!.k;
-  const key = vs.map((v) => FL.js ? js_word(k, v) : v + "ull").join(", ");
+  const key = vs.map((v) => is_js() ? js_word(k, v)
+    : is_zig() ? zig_word(k, v) : v + "ull").join(", ");
   const tab = "TAB_" + memo(FL.tabs, key, () => FL.tabs.size);
-  return FL.js ? `${tab}[Math.min(${s}, ${vs.length - 1})]`
+  return is_js() ? `${tab}[Math.min(${s}, ${vs.length - 1})]`
+    : is_zig() ? zig_tab(tab, s, vs.length - 1)
     : `TAB_AT(${tab}, ${s}, ${vs.length - 1})`;
 }
 
@@ -2625,7 +2682,7 @@ function emit_chain(sc: Scope, arms: [string, () => void][]): void {
     sc.seg.tab++;
     body();
     sc.seg.tab--;
-    if (FL.js) {
+    if (!is_c()) {
       return;
     }
     return ls.slice(n).join("\n")
@@ -2649,11 +2706,17 @@ function emit_chain(sc: Scope, arms: [string, () => void][]): void {
 
 const ID_WORDS = /\/\/.*|\/\*[^]*?\*\/|"(?:\\[^]|[^"\\\n])*"|'(?:\\[^]|[^'\\\n])*'|`(?:\\[^]|[^`\\])*`|(?<![$\u200c\u200d\p{ID_Continue}])([CF]ID)\(([\w./~-]+)\)/gu;
 const ID_C = RegExp(ID_WORDS.source.replace(".", "[^\\r\\n]"), "gu");
+// Zig's id syntax is not wired yet: c_ids refuses that lane on entry, so this
+// constant only keeps the three-way select total.
+const ID_ZIG = ID_C;
 
 function c_ids(src: string, m = "", use?: (p: string, k: Name) => void): string {
-  return src.replace(FL.js ? ID_WORDS : ID_C, (t, p, k, at) => {
+  if (is_zig()) {
+    die(`the ${FL.tgt} target has no id splicer yet`);
+  }
+  return src.replace(is_js() ? ID_WORDS : is_zig() ? ID_ZIG : ID_C, (t, p, k, at) => {
     // '#' starts a private JS name; C's ## may paste an ID macro.
-    if (!p || (FL.js && src[at - 1] === "#")) {
+    if (!p || ((is_js() || is_zig()) && src[at - 1] === "#")) {
       return t;
     }
     const q = [m === "" ? k : m + ":" + k, k].find((q) => q in FL.book.ctrs
@@ -2663,15 +2726,20 @@ function c_ids(src: string, m = "", use?: (p: string, k: Name) => void): string 
       return t;
     }
     if (q === undefined) die(`${p}(${k}) names no constructor or def`);
-    return FL.js ? JSON.stringify(p === "CID" && q in FL.book.ctrs
-      ? js_tag(q) : q) : name_id(p + "_", q);
+    return is_js() ? JSON.stringify(p === "CID" && q in FL.book.ctrs
+      ? js_tag(q) : q) : is_zig() ? die(`the ${FL.tgt} target has no id form yet`)
+      : name_id(p + "_", q);
   });
 }
 
 function effect_src(k: Name, tld: Bend.Def & { i: string[] }): void {
-  const miss = FL.js ? "a foreign def without a .js import: " : "no .c import: ";
+  if (is_zig()) {
+    die(`the ${FL.tgt} target cannot import a foreign def yet`);
+  }
+  const miss = is_js() ? "a foreign def without a .js import: "
+    : is_zig() ? "a foreign def without a .zig import: " : "no .c import: ";
   const path = fs.realpathSync(tld.i.find((x) =>
-    x.endsWith(FL.js ? ".js" : ".c")) ?? die(miss + Bend.name_key(k)));
+    x.endsWith(TGT_EXT[FL.tgt])) ?? die(miss + Bend.name_key(k)));
   const m = tld.m ?? "";
   const seen = FL.effs.get(path);
   if (seen && seen[0] !== m) {
@@ -2679,9 +2747,10 @@ function effect_src(k: Name, tld: Bend.Def & { i: string[] }): void {
   }
   if (!seen) {
     const raw = fs.readFileSync(path, "utf8");
-    const src = FL.js ? raw : raw.replace(/\\[ \t]*(\r\n?|\n)/g, "");
+    const src = is_js() || is_zig() ? raw
+      : raw.replace(/\\[ \t]*(\r\n?|\n)/g, "");
     FL.effs.set(path, [m, src]);
-    if (!FL.js) c_ids(src, m, (p, q) => {
+    if (is_c()) c_ids(src, m, (p, q) => {
       if (p === "CID" && q in FL.book.ctrs) src_add(FL.book.ctrs[q].f);
       if (p === "FID" && fun_runs(tld_of(q))) {
         src_add(q);
@@ -2785,7 +2854,7 @@ function c_header(segs: Seg[], clos: string[]): string {
 }
 
 export function compile_book(book: Bend.Book): string {
-  FL = file_new(main_pure(book), false);
+  FL = file_new(main_pure(book), "c");
   file_book(["main", ...RUNTIME_ADTS]);
   const us = c_units();
   const all = us.flatMap((u) => u.segs);
@@ -2815,7 +2884,7 @@ export function compile_book(book: Bend.Book): string {
   const raw = c_ids(runtime_c("\0", "\0", "\0", "\0")).split("\0");
   const c = String.raw({ raw }, tabs, img, text, reqs);
   // keep nothing memoized: clang may run next while this process waits
-  FL = file_new(book, false);
+  FL = file_new(book, "c");
   return c;
 }
 
@@ -2886,6 +2955,17 @@ function js_text(t: HTerm): string {
 function js_word(k: Name, u: number): string {
   const v = k === "F32" ? Bend.f32_from_bits(u) : u;
   return Object.is(v, -0) ? "-0" : String(v);
+}
+
+// Zig has no word form yet. This stub keeps the three-way select total and
+// dies loudly rather than falling through to the C form.
+function zig_word(k: Name, u: number): string {
+  return die(`the ${FL.tgt} target has no word form yet: ${k} ${u}`);
+}
+
+// Zig has no table access form yet either.
+function zig_tab(tab: string, s: string, n: number): string {
+  return die(`the ${FL.tgt} target has no table access form yet: ${tab}[${n}]`);
 }
 
 function js_key(n: Name): string {
@@ -3086,7 +3166,7 @@ function host(A: HTerm | null, x: string, out: boolean): string {
 
 // A module (the .bend loader, -o <out>.mjs) exports its own callable defs.
 export function js_lib(book: Bend.Book, mod = false): string {
-  FL = file_new(book, true);
+  FL = file_new(book, "js");
   const outs = !mod ? null : [...new Set(FL.book.order)].filter((k) => {
     const t = tld_of(k);
     return done_live(t) && !t.b && t.x === 0 && io_base(FL.book, t.T) === null
