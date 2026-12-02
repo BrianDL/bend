@@ -1,0 +1,764 @@
+//! Bend runtime for the Zig target: the primitives that emitted Zig code calls
+//! into, ported from `RuntimeJs` (`RUNTIME` in `bend2/comp.ts`) with the same
+//! observable semantics, plus a trampoline in place of tail calls.
+//!
+//! This is a library for `wasm32-freestanding`: no allocator, no fds, no argv,
+//! no effects. It is deliberately small — the C runtime's bulk is its parallel
+//! allocator, threads and GPU, none of which exist here, and `RuntimeJs` is 496
+//! lines of JavaScript whose object model a native `Term` does not need.
+//!
+//! `wasm32` has no tail calls (`@call(.always_tail)` refuses to compile for the
+//! target, and the C runtime's `musttail` has no equivalent), so `run_loop` is
+//! a `while` over `Step` that reuses one frame. A tail step never recurses; it
+//! returns a `Step.tail` that the loop consumes. 1,000,000 consecutive tail
+//! steps are covered by a test.
+//!
+//! Deliberately NOT ported, and why:
+//!
+//!   * `word_to_u32` / `u32_to_word` — they pack and unpack a U32 as a bit list
+//!     because JS has no 32-bit integer type; `Term.u32` is already a `u32`, so
+//!     there is no chain to walk and no chain to build.
+//!   * `run_lib`'s arity wrapper — Zig defs have static arity, so the compiler
+//!     knows how many arguments a function takes; there is nothing to curry.
+//!   * `run_clo` — it wraps a JS function in an arrow so a self-jump does not
+//!     re-enter the wrapper (`f.j`). `Clo` is already a bare function pointer
+//!     plus an env, so no wrapper exists and `run_tail` needs no `f.j` check.
+//!   * all of `io_*`, `cli`, `io_sys` — `wasm32-freestanding` has no fds, no
+//!     argv and no host, so there is nothing for them to talk to. Effects, IO
+//!     and argv arrive with the emitter, not with this file.
+//!   * `array_new` / `array_node` / `array_swap` allocation — the arena belongs
+//!     to the emitter; this file only has the arithmetic and the checks.
+//!   * `str_out` / `str_in` — JS's packed-Char replacement of lone surrogates
+//!     is a property of its string representation; a Zig string is UTF-8 bytes
+//!     and the encoder/decoder that owns that invariant is not in this file.
+//!
+//! Strings here are UTF-8 bytes, not JS's packed `Char` units: `char_len` reads
+//! the UTF-8 lead byte width, which is the Zig target's equivalent of JS's
+//! `codePointAt`-based width and is what the issue specifies.
+
+const std = @import("std");
+
+/// The largest Nat: 2^48 - 1, the largest immediate the runtime holds.
+pub const NAT_MAX: u64 = 281474976710655;
+
+/// The deepest array block class: `d + lgs` may not exceed this.
+pub const ARRAY_DEPTH_MAX: u32 = 31;
+
+/// The fail-stop texts of `RuntimeJs`'s `ERRS`, verbatim from `comp.ts`.
+pub const ERR_NAT_MAX: []const u8 = "bend: a Nat past the largest immediate 2^48-1";
+pub const ERR_NAT_IN: []const u8 = "bend: expected a Nat host number: an integer from 0 to 2^53";
+pub const ERR_ARRAY_DEPTH: []const u8 = "bend: an array past the deepest block class 31 (depth + log2 words per cell)";
+pub const ERR_FAIL_STOP: []const u8 = "bend: runtime fail-stop";
+
+/// Every way a primitive here can fail. `RuntimeJs` throws the matching
+/// `ERRS` text; the Zig target returns one of these and `err_text` names it.
+pub const RuntimeError = error{
+    /// `nat_chk` past `NAT_MAX`.
+    NatPastMax,
+    /// `nat_in` on a number that is not a Nat host number.
+    NotAHostNat,
+    /// `array_len` past `ARRAY_DEPTH_MAX`.
+    ArrayTooDeep,
+    /// `array_node_len` on halves of different length.
+    ArrayNodeLenMismatch,
+};
+
+/// The fail-stop text of an error, as `RuntimeJs` would have thrown it.
+pub fn err_text(e: anyerror) []const u8 {
+    return switch (e) {
+        error.NatPastMax => ERR_NAT_MAX,
+        error.NotAHostNat => ERR_NAT_IN,
+        error.ArrayTooDeep => ERR_ARRAY_DEPTH,
+        else => ERR_FAIL_STOP,
+    };
+}
+
+/// A runtime value. The tagged union is the deliberate choice: no pointer
+/// tagging, no minimisation, no NaN boxing.
+pub const Term = union(enum) {
+    u32: u32,
+    f32: f32,
+    nat: u64,
+    str: []const u8,
+    ctr: *const Ctr,
+    clo: *const Clo,
+    unit: void,
+};
+
+/// A constructor: a tag and its fields.
+pub const Ctr = struct { tag: u32, flds: []const Term };
+
+/// A closure: a code pointer and the environment it closes over.
+pub const Clo = struct {
+    f: *const fn (*anyopaque, Term) anyerror!Step,
+    env: *anyopaque,
+};
+
+/// One step of a run: a value, a tail call to perform, or a fail-stop.
+pub const Step = union(enum) {
+    value: Term,
+    tail: struct { f: *const Clo, x: Term },
+    fail: []const u8,
+};
+
+/// `run_tail` hands the call back to the loop instead of making it.
+///
+/// `RuntimeJs` normalises the target here (`f.j?.f === f ? f.j : f`) because
+/// `run_clo` wraps a function in an arrow; a `Clo` here is already the bare
+/// pointer, so there is nothing to normalise.
+pub fn run_tail(f: *const Clo, x: Term) Step {
+    return .{ .tail = .{ .f = f, .x = x } };
+}
+
+/// The trampoline: `RuntimeJs`'s `while (r.$ === "$JMP") r = r.f(r.x)`, as a
+/// `while` over one `Step`. One frame, however many tail steps, because wasm32
+/// has no tail calls to lean on.
+pub fn run_loop(first: Step) Step {
+    var step = first;
+    while (true) {
+        switch (step) {
+            .value, .fail => return step,
+            .tail => |t| step = t.f.f(t.f.env, t.x) catch |e| return .{ .fail = err_text(e) },
+        }
+    }
+}
+
+// Nat
+// ===
+
+/// Inclusive at the bound: `NAT_MAX` passes, `NAT_MAX + 1` fails.
+pub fn nat_chk(n: u64) RuntimeError!u64 {
+    if (n > NAT_MAX) return error.NatPastMax;
+    return n;
+}
+
+/// A host number that is a Nat: an integer from 0 to 2^53, inclusive.
+/// Non-integers, negatives and NaN are rejected.
+pub fn nat_in(n: f64) RuntimeError!u64 {
+    if (!(n == @trunc(n)) or n < 0 or n > 9007199254740992.0) return error.NotAHostNat;
+    return @intFromFloat(n);
+}
+
+/// `(a / b, a % b)`, with `RuntimeJs`'s rule for zero: `(0, a)`, not an error.
+///
+/// Deviation: `RuntimeJs` computes `Math.trunc(a / b)` in f64, which can be off
+/// by one when both operands are near 2^48 (the quotient then needs more than
+/// 53 bits). Nats are real `u64`s here, so this divides exactly.
+pub fn nat_divmod(a: u64, b: u64) struct { u64, u64 } {
+    if (b == 0) return .{ 0, a };
+    return .{ a / b, a % b };
+}
+
+// F32
+// ===
+
+pub fn f32_bits(x: f32) u32 {
+    return @bitCast(x);
+}
+
+pub fn f32_from_bits(u: u32) f32 {
+    return @bitCast(u);
+}
+
+/// `Math.fround`: round a double to the nearest f32, ties to even. Values past
+/// the f32 range become infinities; NaN stays NaN.
+///
+/// Deviation: `RuntimeJs`'s `f32_round` takes a *decimal text* and rounds it
+/// once, because `Number()` has already gone through f64. Here the double is
+/// the input and the text path is `f32_read` (and `f32_show`'s own parse),
+/// both of which round a text to f32 correctly in one step.
+pub fn f32_round(x: f64) f32 {
+    if (std.math.isNan(x)) return std.math.nan(f32);
+    return @floatCast(x);
+}
+
+/// The shortest decimal that reads back as `x`, spelled the way `RuntimeJs`
+/// spells it: `nan`, `inf`, `-inf`, `0`, `-0` for the specials, otherwise
+/// `String(Number(...))` of the shortest round-tripping decimal, so `0.1`,
+/// `1e+30`, `1e-40`, `100`, `0.33333334`.
+///
+/// `buf` must hold at least 16 bytes (the longest f32 spelling is 13); a
+/// shorter buffer yields an empty slice rather than a truncated number.
+pub fn f32_show(buf: []u8, x: f32) []const u8 {
+    if (std.math.isNan(x)) return "nan";
+    if (std.math.isInf(x)) return if (x < 0) "-inf" else "inf";
+    if (x == 0) return if (std.math.signbit(x)) "-0" else "0";
+    const neg = x < 0;
+    const a: f32 = @abs(x);
+    var tmp: [24]u8 = undefined;
+    // `RuntimeJs`: for p = 1..9, take the p-digit decimal of x, and stop at the
+    // first p whose value reads back as x. `s` keeps the last attempt.
+    var s: []const u8 = "nan";
+    var p: u32 = 1;
+    while (p <= 9) : (p += 1) {
+        s = sig_digits_str(a, p, &tmp);
+        const back = std.fmt.parseFloat(f32, s) catch continue;
+        if (@as(u32, @bitCast(back)) == @as(u32, @bitCast(a))) break;
+    }
+    const total = s.len + @intFromBool(neg);
+    if (buf.len < total) return buf[0..0];
+    var o: usize = 0;
+    if (neg) {
+        buf[0] = '-';
+        o = 1;
+    }
+    @memcpy(buf[o..][0..s.len], s);
+    return buf[0..total];
+}
+
+/// `RuntimeJs`'s `f32_read`: optional whitespace, optional sign, then a decimal,
+/// `inf`/`infinity` or `nan` (case-insensitive), and nothing after it. `null`
+/// when it does not parse; `inf*` reads as an infinity.
+pub fn f32_read(s: []const u8) ?f32 {
+    var i: usize = 0;
+    while (i < s.len and is_space(s[i])) i += 1;
+    const start = i;
+    var neg = false;
+    if (i < s.len and (s[i] == '+' or s[i] == '-')) {
+        neg = s[i] == '-';
+        i += 1;
+    }
+    const rest = s[i..];
+    if (eq_ignore_case(rest, "inf") or eq_ignore_case(rest, "infinity")) {
+        return if (neg) -std.math.inf(f32) else std.math.inf(f32);
+    }
+    if (eq_ignore_case(rest, "nan")) return std.math.nan(f32);
+    var int_digits: usize = 0;
+    while (i < s.len and is_digit(s[i])) : (i += 1) int_digits += 1;
+    var frac_digits: usize = 0;
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        while (i < s.len and is_digit(s[i])) : (i += 1) frac_digits += 1;
+    }
+    if (int_digits == 0 and frac_digits == 0) return null;
+    if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
+        i += 1;
+        if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
+        var exp_digits: usize = 0;
+        while (i < s.len and is_digit(s[i])) : (i += 1) exp_digits += 1;
+        if (exp_digits == 0) return null;
+    }
+    if (i != s.len) return null;
+    // `std.fmt.parseFloat` rounds a text to f32 correctly in one step, which is
+    // exactly what `RuntimeJs`'s text-based `f32_round` does.
+    return std.fmt.parseFloat(f32, s[start..]) catch null;
+}
+
+fn is_space(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == 0x0b or c == 0x0c or c == '\r';
+}
+
+fn is_digit(c: u8) bool {
+    return c >= '0' and c <= '9';
+}
+
+fn eq_ignore_case(s: []const u8, lower: []const u8) bool {
+    if (s.len != lower.len) return false;
+    for (s, lower) |c, l| {
+        if (std.ascii.toLower(c) != l) return false;
+    }
+    return true;
+}
+
+/// `x = m * 2^e`, exactly, for a finite positive f32.
+const Exact = struct { m: u512, e: i32 };
+
+fn exact_parts(x: f32) Exact {
+    const bits: u32 = @bitCast(x);
+    const biased: u32 = (bits >> 23) & 0xff;
+    const frac: u32 = bits & 0x7fffff;
+    if (biased == 0) return .{ .m = frac, .e = -149 };
+    return .{ .m = frac | 0x800000, .e = @as(i32, @intCast(biased)) - 150 };
+}
+
+fn pow2(n: u32) u512 {
+    return @as(u512, 1) << @intCast(n);
+}
+
+fn pow5(n: u32) u512 {
+    var r: u512 = 1;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) r *= 5;
+    return r;
+}
+
+/// `round(x / 10^k)`, ties away from zero, in exact integer arithmetic: `x` is
+/// `m * 2^e`, so the quotient is `m * 2^(e-k) / 5^k`, and `u512` holds every
+/// numerator and denominator an f32 can produce (the widest is `5^53 * 2^211`).
+fn round_scaled(x: f32, k: i32) u512 {
+    const ex = exact_parts(x);
+    var num: u512 = ex.m;
+    var den: u512 = 1;
+    const shift: i32 = ex.e - k;
+    if (shift >= 0) num *= pow2(@intCast(shift)) else den *= pow2(@intCast(-shift));
+    if (k >= 0) den *= pow5(@intCast(k)) else num *= pow5(@intCast(-k));
+    return (2 * num + den) / (2 * den);
+}
+
+/// The p-significant-digit decimal of `a` (`> 0`), spelled as `RuntimeJs`
+/// spells it: `Number(x.toExponential(p - 1))` then `String(...)`.
+fn sig_digits_str(a: f32, p: u32, out: *[24]u8) []const u8 {
+    // floor(log10 a) + 1, from the shortest spelling of a.
+    const head = dec_of(@as(f64, a));
+    var k: i32 = head.n - @as(i32, @intCast(p));
+    var d = round_scaled(a, k);
+    const lo = pow10(p - 1);
+    const hi = pow10(p);
+    // Normalise to exactly p digits: rounding may carry into a new power of ten
+    // (9.99 -> 10) and the log10 estimate may sit one out.
+    while (d >= hi) {
+        d /= 10;
+        k += 1;
+    }
+    while (d < lo and d != 0) {
+        d *= 10;
+        k -= 1;
+    }
+    var dbuf: [24]u8 = undefined;
+    const digits = std.fmt.bufPrint(&dbuf, "{d}", .{d}) catch unreachable;
+    var tbuf: [48]u8 = undefined;
+    const text = std.fmt.bufPrint(&tbuf, "{s}e{d}", .{ digits, k }) catch unreachable;
+    const val = std.fmt.parseFloat(f64, text) catch unreachable;
+    return js_num_str(val, out);
+}
+
+fn pow10(n: u32) u512 {
+    var r: u512 = 1;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) r *= 10;
+    return r;
+}
+
+/// A double's shortest round-tripping digits, as ECMA-262's `Number::toString`
+/// sees them: `value = digits * 10^(n - digits.len)`, `n` the point position.
+const Dec = struct {
+    neg: bool,
+    digits: [64]u8,
+    len: usize,
+    n: i32,
+};
+
+fn dec_of(d: f64) Dec {
+    // Zig's `{d}` prints the shortest digits that read back as `d`, in plain
+    // decimal — never an exponent — which is the one thing needed here.
+    var plain_buf: [400]u8 = undefined;
+    const plain = std.fmt.bufPrint(&plain_buf, "{d}", .{d}) catch unreachable;
+    var out = Dec{ .neg = false, .digits = undefined, .len = 0, .n = 0 };
+    var i: usize = 0;
+    if (i < plain.len and (plain[i] == '-' or plain[i] == '+')) {
+        out.neg = plain[i] == '-';
+        i += 1;
+    }
+    var point: usize = 0;
+    var seen_point = false;
+    var nd: usize = 0;
+    while (i < plain.len) : (i += 1) {
+        const c = plain[i];
+        if (c == '.') {
+            seen_point = true;
+            point = nd;
+            continue;
+        }
+        out.digits[nd] = c;
+        nd += 1;
+    }
+    if (!seen_point) point = nd;
+    // Strip leading zeros, moving the point with them.
+    var lead: usize = 0;
+    while (lead + 1 < nd and out.digits[lead] == '0') lead += 1;
+    const n: i32 = @as(i32, @intCast(point)) - @as(i32, @intCast(lead));
+    // Strip trailing zeros: they carry no information in a shortest spelling.
+    while (nd > lead + 1 and out.digits[nd - 1] == '0') nd -= 1;
+    const len = nd - lead;
+    var j: usize = 0;
+    while (j < len) : (j += 1) out.digits[j] = out.digits[lead + j];
+    out.len = len;
+    out.n = n;
+    return out;
+}
+
+/// `String(d)` for a finite non-zero double: ECMA-262 `Number::toString`, the
+/// spelling `RuntimeJs` inherits from JavaScript.
+fn js_num_str(d: f64, out: []u8) []const u8 {
+    const dec = dec_of(d);
+    const digits = dec.digits[0..dec.len];
+    const k: i32 = @intCast(dec.len);
+    const n = dec.n;
+    var o: usize = 0;
+    if (dec.neg) {
+        out[o] = '-';
+        o += 1;
+    }
+    if (k <= n and n <= 21) {
+        @memcpy(out[o..][0..digits.len], digits);
+        o += digits.len;
+        var z: i32 = n - k;
+        while (z > 0) : (z -= 1) {
+            out[o] = '0';
+            o += 1;
+        }
+    } else if (0 < n and n <= 21) {
+        const cut: usize = @intCast(n);
+        @memcpy(out[o..][0..cut], digits[0..cut]);
+        o += cut;
+        out[o] = '.';
+        o += 1;
+        @memcpy(out[o..][0 .. digits.len - cut], digits[cut..]);
+        o += digits.len - cut;
+    } else if (-6 < n and n <= 0) {
+        out[o] = '0';
+        o += 1;
+        out[o] = '.';
+        o += 1;
+        var z: i32 = -n;
+        while (z > 0) : (z -= 1) {
+            out[o] = '0';
+            o += 1;
+        }
+        @memcpy(out[o..][0..digits.len], digits);
+        o += digits.len;
+    } else {
+        out[o] = digits[0];
+        o += 1;
+        if (digits.len > 1) {
+            out[o] = '.';
+            o += 1;
+            @memcpy(out[o..][0 .. digits.len - 1], digits[1..]);
+            o += digits.len - 1;
+        }
+        out[o] = 'e';
+        o += 1;
+        const e = n - 1;
+        out[o] = if (e < 0) '-' else '+';
+        o += 1;
+        var ebuf: [8]u8 = undefined;
+        const es = std.fmt.bufPrint(&ebuf, "{d}", .{@abs(e)}) catch unreachable;
+        @memcpy(out[o..][0..es.len], es);
+        o += es.len;
+    }
+    return out[0..o];
+}
+
+// String
+// ======
+
+/// The UTF-8 width of the Char starting at `at`: 1, 2, 3 or 4 bytes. A
+/// continuation byte, an invalid lead or a position at (or past) the end steps
+/// one byte, so a scan always advances and never runs off the slice.
+pub fn char_len(s: []const u8, at: usize) usize {
+    if (at >= s.len) return 1;
+    const b = s[at];
+    if (b < 0x80) return 1;
+    if (b < 0xc0) return 1;
+    if (b < 0xe0) return 2;
+    if (b < 0xf0) return 3;
+    if (b < 0xf8) return 4;
+    return 1;
+}
+
+/// `s` contains `p`, where a match may only START at a Char boundary: the scan
+/// steps by `char_len`, never by one byte. An empty `p` matches.
+pub fn string_contains(s: []const u8, p: []const u8) bool {
+    var at: usize = 0;
+    while (at <= s.len) {
+        if (std.mem.startsWith(u8, s[at..], p)) return true;
+        at += char_len(s, at);
+    }
+    return false;
+}
+
+// Array
+// =====
+
+/// The length of a `d`-deep array: `2^d`, or a fail-stop when `d > 31 - lgs`.
+pub fn array_len(d: u32, lgs: u32) RuntimeError!usize {
+    if (lgs > ARRAY_DEPTH_MAX or d > ARRAY_DEPTH_MAX - lgs) return error.ArrayTooDeep;
+    return @as(usize, 1) << @intCast(d);
+}
+
+/// The length of an array node: the two halves must have EQUAL length
+/// (`RuntimeJs` throws otherwise), and the node is their concatenation.
+pub fn array_node_len(a: usize, b: usize) RuntimeError!usize {
+    if (a != b) return error.ArrayNodeLenMismatch;
+    return a + b;
+}
+
+/// `i & (len - 1)`: indices wrap. A zero length is not a division and does not
+/// trap — the mask wraps to all ones, so the index passes through, as
+/// `i & -1` does in `RuntimeJs`.
+pub fn array_index(i: usize, len: usize) usize {
+    return i & (len -% 1);
+}
+
+// Tests
+// =====
+
+const testing = std.testing;
+
+/// A tail chain: it counts its steps and returns the term it was handed.
+const Chain = struct {
+    steps: u32 = 0,
+    limit: u32,
+    fn step(env: *anyopaque, x: Term) anyerror!Step {
+        const self: *Chain = @ptrCast(@alignCast(env));
+        self.steps += 1;
+        if (self.steps >= self.limit) return .{ .value = x };
+        return run_tail(&chain_clo, x);
+    }
+};
+
+var chain_box: Chain = .{ .limit = 0 };
+const chain_clo = Clo{ .f = Chain.step, .env = &chain_box };
+
+fn boom(_: *anyopaque, _: Term) anyerror!Step {
+    return error.NatPastMax;
+}
+
+const boom_clo = Clo{ .f = boom, .env = undefined };
+
+test "nat_chk is inclusive at the bound" {
+    try testing.expectEqual(NAT_MAX, try nat_chk(NAT_MAX));
+    try testing.expectEqual(@as(u64, 0), try nat_chk(0));
+    try testing.expectEqual(@as(u64, 1), try nat_chk(1));
+    try testing.expectError(error.NatPastMax, nat_chk(NAT_MAX + 1));
+    try testing.expectError(error.NatPastMax, nat_chk(std.math.maxInt(u64)));
+    try testing.expectEqual(@as(u64, 281474976710655), NAT_MAX);
+}
+
+test "nat_in takes integers from 0 to 2^53" {
+    try testing.expectEqual(@as(u64, 0), try nat_in(0));
+    try testing.expectEqual(@as(u64, 42), try nat_in(42));
+    try testing.expectEqual(@as(u64, 9007199254740992), try nat_in(9007199254740992.0));
+    try testing.expectError(error.NotAHostNat, nat_in(-1));
+    try testing.expectError(error.NotAHostNat, nat_in(1.5));
+    try testing.expectError(error.NotAHostNat, nat_in(std.math.nan(f64)));
+    try testing.expectError(error.NotAHostNat, nat_in(std.math.inf(f64)));
+    try testing.expectError(error.NotAHostNat, nat_in(9007199254740994.0));
+}
+
+test "nat_divmod by zero returns (0, a)" {
+    const z = nat_divmod(7, 0);
+    try testing.expectEqual(@as(u64, 0), z[0]);
+    try testing.expectEqual(@as(u64, 7), z[1]);
+    const zero = nat_divmod(0, 0);
+    try testing.expectEqual(@as(u64, 0), zero[0]);
+    try testing.expectEqual(@as(u64, 0), zero[1]);
+}
+
+test "nat_divmod divides and takes the remainder" {
+    const r = nat_divmod(7, 3);
+    try testing.expectEqual(@as(u64, 2), r[0]);
+    try testing.expectEqual(@as(u64, 1), r[1]);
+    const exact = nat_divmod(NAT_MAX, 1);
+    try testing.expectEqual(NAT_MAX, exact[0]);
+    try testing.expectEqual(@as(u64, 0), exact[1]);
+    const big = nat_divmod(NAT_MAX, NAT_MAX);
+    try testing.expectEqual(@as(u64, 1), big[0]);
+    try testing.expectEqual(@as(u64, 0), big[1]);
+}
+
+test "f32 bits round-trip" {
+    const vals = [_]f32{ 0, -0.0, 1, -1, 0.1, 1.0 / 3.0, 1e30, -3.25, 1e-45, std.math.inf(f32) };
+    for (vals) |v| {
+        try testing.expectEqual(f32_bits(v), f32_bits(f32_from_bits(f32_bits(v))));
+    }
+    try testing.expectEqual(@as(u32, 0x80000000), f32_bits(-0.0));
+    try testing.expectEqual(@as(u32, 0x3dcccccd), f32_bits(0.1));
+    try testing.expectEqual(@as(u32, 1), f32_bits(f32_from_bits(1)));
+    try testing.expectEqual(@as(u32, 0x7fc00000), f32_bits(f32_from_bits(0x7fc00000)));
+}
+
+test "f32_round is Math.fround" {
+    try testing.expectEqual(f32_bits(@as(f32, 0.1)), f32_bits(f32_round(0.1)));
+    try testing.expectEqual(f32_bits(@as(f32, 1.0 / 3.0)), f32_bits(f32_round(1.0 / 3.0)));
+    try testing.expectEqual(@as(f32, 1.5), f32_round(1.5));
+    try testing.expectEqual(@as(f32, -3.25), f32_round(-3.25));
+    try testing.expect(std.math.isInf(f32_round(1e300)));
+    try testing.expect(std.math.isInf(f32_round(3.5e38)));
+    try testing.expect(f32_round(-1e300) < 0);
+    try testing.expect(std.math.isNan(f32_round(std.math.nan(f64))));
+    try testing.expectEqual(f32_bits(@as(f32, 16777216)), f32_bits(f32_round(16777217.0)));
+}
+
+test "f32_show spells the specials" {
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("nan", f32_show(&buf, std.math.nan(f32)));
+    try testing.expectEqualStrings("inf", f32_show(&buf, std.math.inf(f32)));
+    try testing.expectEqualStrings("-inf", f32_show(&buf, -std.math.inf(f32)));
+    try testing.expectEqualStrings("0", f32_show(&buf, 0));
+    try testing.expectEqualStrings("-0", f32_show(&buf, -0.0));
+}
+
+// Captured by running `RuntimeJs`'s own `f32_show` under node/bun, with the
+// input already an f32 (`Math.fround(v)`); see the handoff. Do not retype.
+test "f32_show matches RuntimeJs on captured values" {
+    var buf: [32]u8 = undefined;
+    const cases = [_]struct { v: f64, s: []const u8 }{
+        .{ .v = 0.1, .s = "0.1" },
+        .{ .v = 1.0 / 3.0, .s = "0.33333334" },
+        .{ .v = 1e30, .s = "1e+30" },
+        .{ .v = -0.0, .s = "-0" },
+        .{ .v = 1.5, .s = "1.5" },
+        .{ .v = -3.25, .s = "-3.25" },
+        .{ .v = 0.0, .s = "0" },
+        .{ .v = 100.0, .s = "100" },
+        .{ .v = 1e-40, .s = "1e-40" },
+        .{ .v = 0.2, .s = "0.2" },
+        .{ .v = 1e-45, .s = "1e-45" },
+        .{ .v = 3.4e38, .s = "3.4e+38" },
+        .{ .v = -1e-40, .s = "-1e-40" },
+        .{ .v = 2.5, .s = "2.5" },
+        .{ .v = 65504.0, .s = "65504" },
+        .{ .v = 1.0 / 7.0, .s = "0.14285715" },
+        .{ .v = 123.456, .s = "123.456" },
+        .{ .v = 1e21, .s = "1e+21" },
+        .{ .v = 1e-7, .s = "1e-7" },
+        .{ .v = 1e20, .s = "100000000000000000000" },
+        .{ .v = 1234567890.0, .s = "1234568000" },
+        .{ .v = 16777216.0, .s = "16777216" },
+        .{ .v = 1e-6, .s = "0.000001" },
+        .{ .v = -1.0, .s = "-1" },
+        .{ .v = 1e10, .s = "10000000000" },
+    };
+    for (cases) |c| {
+        const x: f32 = f32_round(c.v);
+        try testing.expectEqualStrings(c.s, f32_show(&buf, x));
+        // and the spelling reads back as the same f32
+        try testing.expectEqual(f32_bits(x), f32_bits(f32_read(c.s).?));
+    }
+}
+
+test "f32_show of a short buffer is empty, not truncated" {
+    var small: [3]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), f32_show(&small, 1e30).len);
+}
+
+test "f32_read parses decimals, inf and nan" {
+    try testing.expectEqual(@as(f32, 1.5), f32_read("1.5").?);
+    try testing.expectEqual(@as(f32, 1.5), f32_read("  +1.5").?);
+    try testing.expectEqual(@as(f32, -1.5), f32_read("\t\n\x0b\x0c\r -1.5").?);
+    try testing.expectEqual(@as(f32, 1), f32_read("1.").?);
+    try testing.expectEqual(@as(f32, 0.5), f32_read(".5").?);
+    try testing.expectEqual(@as(f32, 1000), f32_read("1e3").?);
+    try testing.expectEqual(@as(f32, 0.001), f32_read("1E-3").?);
+    try testing.expectEqual(f32_bits(std.math.inf(f32)), f32_bits(f32_read("inf").?));
+    try testing.expectEqual(f32_bits(std.math.inf(f32)), f32_bits(f32_read("INF").?));
+    try testing.expectEqual(f32_bits(std.math.inf(f32)), f32_bits(f32_read("Infinity").?));
+    try testing.expectEqual(f32_bits(-std.math.inf(f32)), f32_bits(f32_read("-inf").?));
+    try testing.expect(std.math.isNan(f32_read("nan").?));
+    try testing.expect(std.math.isNan(f32_read("-NaN").?));
+    try testing.expectEqual(@as(f32, 0), f32_read("1e-999").?);
+    try testing.expectEqual(f32_bits(std.math.inf(f32)), f32_bits(f32_read("1e999").?));
+}
+
+test "f32_read rejects what the JS regex rejects" {
+    try testing.expectEqual(@as(?f32, null), f32_read(""));
+    try testing.expectEqual(@as(?f32, null), f32_read(" "));
+    try testing.expectEqual(@as(?f32, null), f32_read("abc"));
+    try testing.expectEqual(@as(?f32, null), f32_read("1.5x"));
+    try testing.expectEqual(@as(?f32, null), f32_read("1.5 "));
+    try testing.expectEqual(@as(?f32, null), f32_read("1e"));
+    try testing.expectEqual(@as(?f32, null), f32_read("1e+"));
+    try testing.expectEqual(@as(?f32, null), f32_read("+"));
+    try testing.expectEqual(@as(?f32, null), f32_read("."));
+    try testing.expectEqual(@as(?f32, null), f32_read("1.5.5"));
+    try testing.expectEqual(@as(?f32, null), f32_read("0x10"));
+    try testing.expectEqual(@as(?f32, null), f32_read("infinit"));
+    try testing.expectEqual(@as(?f32, null), f32_read("nanx"));
+}
+
+test "char_len reads the UTF-8 lead byte" {
+    const s = "aé€𝄞";
+    try testing.expectEqual(@as(usize, 1), char_len(s, 0));
+    try testing.expectEqual(@as(usize, 2), char_len(s, 1));
+    try testing.expectEqual(@as(usize, 3), char_len(s, 3));
+    try testing.expectEqual(@as(usize, 4), char_len(s, 6));
+    try testing.expectEqual(@as(usize, 10), s.len);
+    // a continuation byte and the end both step one, so a scan terminates
+    try testing.expectEqual(@as(usize, 1), char_len(s, 2));
+    try testing.expectEqual(@as(usize, 1), char_len(s, s.len));
+    try testing.expectEqual(@as(usize, 1), char_len("", 0));
+}
+
+test "string_contains only starts at a Char boundary" {
+    const hay = "aé€𝄞z";
+    try testing.expect(string_contains(hay, "a"));
+    try testing.expect(string_contains(hay, "é"));
+    try testing.expect(string_contains(hay, "€"));
+    try testing.expect(string_contains(hay, "𝄞"));
+    try testing.expect(string_contains(hay, "z"));
+    try testing.expect(string_contains(hay, "é€"));
+    try testing.expect(string_contains(hay, ""));
+    try testing.expect(string_contains(hay, "aé€𝄞z"));
+    try testing.expect(!string_contains(hay, "q"));
+    // the tail of a multi-byte Char is not a match start
+    try testing.expect(!string_contains(hay, "\xa9"));
+    try testing.expect(!string_contains("abc", "abcd"));
+    try testing.expect(string_contains("abc", "abc"));
+    try testing.expect(!string_contains("", "a"));
+}
+
+test "array_len stops at 31 - lgs" {
+    try testing.expectEqual(@as(usize, 1), try array_len(0, 31));
+    try testing.expectEqual(@as(usize, 1), try array_len(0, 0));
+    try testing.expectEqual(@as(usize, 2), try array_len(1, 0));
+    try testing.expectEqual(@as(usize, 8), try array_len(3, 0));
+    try testing.expectEqual(@as(usize, 1) << 30, try array_len(30, 1));
+    try testing.expectError(error.ArrayTooDeep, array_len(1, 31));
+    try testing.expectError(error.ArrayTooDeep, array_len(32, 0));
+    try testing.expectError(error.ArrayTooDeep, array_len(0, 32));
+    try testing.expectEqual(@as(usize, 1) << 31, try array_len(31, 0));
+}
+
+test "array_node_len wants halves of equal length" {
+    try testing.expectEqual(@as(usize, 0), try array_node_len(0, 0));
+    try testing.expectEqual(@as(usize, 8), try array_node_len(4, 4));
+    try testing.expectError(error.ArrayNodeLenMismatch, array_node_len(4, 5));
+    try testing.expectError(error.ArrayNodeLenMismatch, array_node_len(0, 1));
+}
+
+test "array_index wraps and a zero length does not trap" {
+    try testing.expectEqual(@as(usize, 0), array_index(0, 8));
+    try testing.expectEqual(@as(usize, 7), array_index(7, 8));
+    try testing.expectEqual(@as(usize, 0), array_index(8, 8));
+    try testing.expectEqual(@as(usize, 3), array_index(11, 8));
+    try testing.expectEqual(@as(usize, 1), array_index(1, 2));
+    try testing.expectEqual(@as(usize, 5), array_index(5, 0));
+    try testing.expectEqual(@as(usize, 0), array_index(0, 0));
+}
+
+test "run_loop reaches a value" {
+    chain_box = .{ .limit = 0 };
+    try testing.expectEqual(@as(u32, 0), chain_box.steps);
+    chain_box = .{ .limit = 1 };
+    const out = run_loop(run_tail(&chain_clo, .{ .nat = 7 }));
+    switch (out) {
+        .value => |v| try testing.expectEqual(@as(u64, 7), v.nat),
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(u32, 1), chain_box.steps);
+    // a value that is not a tail step passes straight through
+    const v = run_loop(.{ .value = .{ .unit = {} } });
+    try testing.expectEqual(Step.value, std.meta.activeTag(v));
+}
+
+test "run_loop turns a closure error into a fail-stop" {
+    const out = run_loop(run_tail(&boom_clo, .{ .unit = {} }));
+    switch (out) {
+        .fail => |why| try testing.expectEqualStrings(ERR_NAT_MAX, why),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "run_loop survives 1,000,000 consecutive tail steps" {
+    chain_box = .{ .limit = 1_000_000 };
+    const x = Term{ .nat = 7 };
+    const out = run_loop(run_tail(&chain_clo, x));
+    // The chain threads the box's x and returns the step's input, exactly as
+    // `RuntimeJs` does (`r = r.f(r.x)`); the counter is what proves it ran.
+    try testing.expectEqual(@as(u32, 1_000_000), chain_box.steps);
+    switch (out) {
+        .value => |v| try testing.expectEqual(@as(u64, 7), v.nat),
+        else => return error.TestUnexpectedResult,
+    }
+}
