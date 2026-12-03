@@ -537,12 +537,20 @@ pub fn zig_natt(x: u64) Term {
 }
 
 /// A constructor with no fields, by tag: True and False arrive this way.
-pub fn zig_ctr(tag: u32) Term {
-    return .{ .ctr = &.{ .tag = tag, .flds = &.{} } };
+///
+/// `tag` is comptime on purpose. `&.{ … }` is only placed in static memory
+/// when every field is comptime-known; with a runtime tag Zig builds it in the
+/// function's frame and the returned pointer dangles, so the caller reads
+/// whatever the stack held next (a `zig_bool` came back as tag 83521).
+pub fn zig_ctr(comptime tag: u32) Term {
+    const C = struct {
+        const one = Ctr{ .tag = tag, .flds = &.{} };
+    };
+    return .{ .ctr = &C.one };
 }
 
-pub fn zig_bool(b: bool, t_tag: u32, f_tag: u32) Term {
-    return zig_ctr(if (b) t_tag else f_tag);
+pub fn zig_bool(b: bool, comptime t_tag: u32, comptime f_tag: u32) Term {
+    return if (b) zig_ctr(t_tag) else zig_ctr(f_tag);
 }
 
 /// A string term, borrowed from the caller's buffer.
@@ -556,6 +564,48 @@ var zig_show_buf: [64]u8 = undefined;
 
 pub fn zig_buf() []u8 {
     return &zig_show_buf;
+}
+
+/// The one scratch buffer `U32.show` formats into. Kept apart from
+/// `zig_show_buf` so a `U32.show` nested inside an `F32.show` cannot clobber
+/// it; ten digits and a sign is the widest a u32 spells.
+var zig_u32_buf: [16]u8 = undefined;
+
+pub fn zig_u32_buf_get() []u8 {
+    return &zig_u32_buf;
+}
+
+/// `U32.show` as `RuntimeJs` spells it: the plain decimal, no padding.
+///
+/// The base.bend def builds a cons-list of `Char`, and the Zig lane holds a
+/// `String` as a `[]const u8`, so that def has no representation here; the
+/// emitter routes `U32.show` to this instead. `buf` must hold 16 bytes.
+pub fn u32_show(buf: []u8, x: u32) []const u8 {
+    if (buf.len < 16) return "";
+    if (x == 0) {
+        buf[0] = '0';
+        return buf[0..1];
+    }
+    var tmp: [10]u8 = undefined;
+    var n: usize = 0;
+    var v = x;
+    while (v != 0) : (v /= 10) {
+        tmp[n] = '0' + @as(u8, @intCast(v % 10));
+        n += 1;
+    }
+    var i: usize = 0;
+    while (i < n) : (i += 1) buf[i] = tmp[n - 1 - i];
+    return buf[0..n];
+}
+
+/// The bytes an effect writes for a term. A `String` is a `[]const u8` in this
+/// lane; anything else writes nothing rather than dying, which is the same
+/// shape `bend_entry` uses for a value it cannot turn into a u32.
+pub fn io_bytes(t: Term) []const u8 {
+    return switch (t) {
+        .str => |s| s,
+        else => "",
+    };
 }
 
 /// `F32.to_u32` as the JS lane has it: a value in [1, 2^32) floors, else 0.
