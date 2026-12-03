@@ -3402,10 +3402,10 @@ function zig_lam(sc: Scope, x: Of<"Lam">, ty0: HTerm | null): string {
   if (caps.length > 0) {
     decls.push(`fn ${M}(${ps.join(", ")}) Term {\n`
       + `${caps.map((_, j) => `    ${V}.f${j} = c${j};`).join("\n")}\n`
-      + `    return Term{ .clo = &${C} };\n}`);
+      + `    return Term{ .clo = ${C} };\n}`);
   }
   ZIG_CLOS.push(decls.join("\n"));
-  const term = `Term{ .clo = &${C} }`;
+  const term = `Term{ .clo = ${C} }`;
   return caps.length === 0 ? term
     : `${M}(${caps.map(([, n]) => n).join(", ")})`;
 }
@@ -3475,7 +3475,10 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
       const flds = ctr_flds(x).map((f) => zig_expr(sc, f));
       const fs = flds.length === 0 ? "&.{}" : flds.length === 1
         ? `&.{${flds[0]}}` : `&.{ ${flds.join(", ")} }`;
-      return `Term{ .ctr = &.{ .tag = ${zig_tag(x.k)}, .flds = ${fs} } }`;
+      // The node is a value (`Term.ctr` is a `Ctr`, not a pointer) and the
+      // fields are COPIED into a heap block by `zig_ctrn`, so the slice never
+      // points at this frame's temporary. A zero-field constructor is rodata.
+      return `zig_ctrn(${zig_tag(x.k)}, ${fs})`;
     }
     case "Let": {
       const o = term_open(x);
@@ -3647,11 +3650,20 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
     return die("the zig target does not handle effects yet");
   }
   const rest = args.slice(1);
-  const arm = (h: HTerm, fs: string[]): string => {
+  // `pre` runs before the arm body: the field bindings, then the release of
+  // the scrutinee's field block. A Bend value is linear, so a constructor is
+  // spent once its fields have been copied out — that is the whole reason the
+  // heap reuses cells instead of growing without bound.
+  const arm = (h: HTerm, fs: string[], pre: string[] = []): string => {
     const lines: string[] = [];
     const fx = { ...sc, fresh: new Map() };
     zig_func(fx, h, null, [...fs, ...rest], lc, lines);
-    return lines.join("\n");
+    const body = lines.join("\n");
+    // A bound field the arm does not mention is still a `const`, and Zig
+    // refuses an unused one: discard exactly those, as `zig_def` does.
+    const disc = fs.filter((f) => !new RegExp(`\\b${f}\\b`).test(body))
+      .map((f) => `_ = ${f};`);
+    return [...pre, ...disc, body].join("\n");
   };
   if (rows !== null) {
     if (adt.k !== "Nat" && adt.k !== "U32" && adt.k !== "F32") {
@@ -3683,11 +3695,15 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
   const arms = mat_ctrs(x, adt);
   const prongs = arms.map(([k, h]) => {
     if (k === "" || k === "_") {
-      return `    else => {\n${zig_lines(arm(h, []), 8)}\n    },`;
+      return `    else => {\n${zig_lines(arm(h, [], [`heap_release(${s});`]), 8)}\n    },`;
     }
     const n = ctr_live(FL.book.ctrs[k]).length;
-    const fs = [...Array(n).keys()].map((j) => `${s}.ctr.flds[${j}]`);
-    return `    ${zig_tag(k)} => {\n${zig_lines(arm(h, fs), 8)}\n    },`;
+    const fs = [...Array(n).keys()].map((j) => `${s}_f${j}`);
+    const pre = [
+      ...fs.map((f, j) => `const ${f} = ${s}.ctr.flds[${j}];`),
+      `heap_release(${s});`,
+    ];
+    return `    ${zig_tag(k)} => {\n${zig_lines(arm(h, fs, pre), 8)}\n    },`;
   });
   if (arms.every(([k]) => k !== "" && k !== "_")) {
     prongs.push("    else => unreachable,");
