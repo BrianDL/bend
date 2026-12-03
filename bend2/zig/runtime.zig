@@ -123,6 +123,23 @@ pub fn run_loop(first: Step) Step {
     }
 }
 
+/// The `Term` a step settles on. A fail-stop has no term to hand back, so it
+/// panics with the text `RuntimeJs` would have thrown; `.tail` cannot survive
+/// `run_loop`.
+pub fn run_val(first: Step) Term {
+    return switch (run_loop(first)) {
+        .value => |v| v,
+        .fail => |m| @panic(m),
+        .tail => unreachable,
+    };
+}
+
+/// Applying a `Term` that holds a closure: the environment comes out of the
+/// `Term`, so the emitter never has to name `Clo` or reach inside the union.
+pub fn run_clo(f: Term, x: Term) Step {
+    return run_tail(f.clo, x);
+}
+
 // Nat
 // ===
 
