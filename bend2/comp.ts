@@ -3240,6 +3240,93 @@ function zig_lines(s: string, n: number): string {
   return s.split("\n").map((l) => pad + l).join("\n");
 }
 
+// Closure functions and their static environments, one pair per closure site,
+// collected while a def is emitted and printed after every def. A closure body
+// can hold another lambda, so the list is drained until it stops growing.
+let ZIG_CLOS: string[] = [];
+let ZIG_SITE = 0;
+
+// zig_step prints a term as a `Step`, which is what a closure function returns:
+// applying a closure is a tail step the trampoline continues, and anything else
+// settles into a value.
+function zig_step(sc: Scope, tm: HTerm, ty0: HTerm | null): string {
+  const [x, ty] = ty_peel(tm, ty0);
+  const m = term_spine(x);
+  if (m.k === CLO_APPLY) {
+    return `return run_clo(${zig_expr(sc, m.xs[0])}, ${zig_expr(sc, m.xs[1])});`;
+  }
+  return `return .{ .value = ${zig_nest(zig_expr(sc, x, ty), 4)} };`;
+}
+
+// zig_lam turns a lambda into a `Term{ .clo = &… }`: a synthesised Zig function
+// of `(env, Term) Step` plus the environment it closes over.
+//
+// `wasm32-freestanding` has no allocator, so the environment is a static
+// shoebox — one struct and one `Clo` per closure site, both at file scope and
+// written at the point the lambda is created. Nothing is allocated and nothing
+// escapes the module. The cost of the choice: a site holds one live instance at
+// a time, so two closures made at the same site share their box (a site inside
+// a `$pc` loop overwrites its own environment on the next turn).
+function zig_lam(sc: Scope, x: Of<"Lam">, ty0: HTerm | null): string {
+  const all = ty_all(ty0);
+  const o = term_open(x);
+  const id = ZIG_SITE++;
+  const T = `ZigEnv_${id}`;
+  const V = `zig_env_${id}`;
+  const F = `zig_lam_${id}`;
+  const C = `zig_clo_${id}`;
+  // what the body still uses of what the enclosing scope bound
+  const caps: [number, string][] = [];
+  for (const [i, n] of [...FL.names]) {
+    if (i !== o.ps[0].i && /^[A-Za-z_][A-Za-z0-9_]*$/.test(n)
+      && rest_use([o.b], PROBES[i]) > 0) {
+      caps.push([i, n]);
+    }
+  }
+  const en = caps.map((_, j) => `zc${id}_${j}`);
+  const saved = new Map<number, string | undefined>();
+  const set = (i: number, v: string) => {
+    if (!saved.has(i)) {
+      saved.set(i, FL.names.get(i));
+    }
+    FL.names.set(i, v);
+  };
+  caps.forEach(([i], j) => set(i, en[j]));
+  set(o.ps[0].i, "x");
+  const body = zig_step(sc, o.b, all.B(o.ps[0]));
+  for (const [i, v] of saved) {
+    if (v === undefined) {
+      FL.names.delete(i);
+    } else {
+      FL.names.set(i, v);
+    }
+  }
+  const fn = [caps.length === 0 ? "    _ = env;"
+    : `    const e: *const ${T} = @ptrCast(@alignCast(env));`,
+  ...rest_use([o.b], o.ps[0]) === 0 ? ["    _ = x;"] : [],
+  ...caps.map((_, j) => `    const ${en[j]} = e.f${j};`),
+  zig_lines(body, 4)].join("\n");
+  // The box is written by a small maker function rather than a `blk:` here, so
+  // the creation point is one call whatever the surrounding indentation is.
+  const M = `zig_mk_${id}`;
+  const ps = caps.map((_, j) => `c${j}: Term`);
+  const decls = caps.length === 0 ? []
+    : [`const ${T} = struct {\n${caps.map((_, j) => `    f${j}: Term,`)
+      .join("\n")}\n};`, `var ${V}: ${T} = undefined;`];
+  decls.push(`fn ${F}(env: *anyopaque, x: Term) anyerror!Step {\n${fn}\n}`,
+    `const ${C} = Clo{ .f = ${F}, .env = ${caps.length === 0 ? "undefined"
+      : `&${V}`} };`);
+  if (caps.length > 0) {
+    decls.push(`fn ${M}(${ps.join(", ")}) Term {\n`
+      + `${caps.map((_, j) => `    ${V}.f${j} = c${j};`).join("\n")}\n`
+      + `    return Term{ .clo = &${C} };\n}`);
+  }
+  ZIG_CLOS.push(decls.join("\n"));
+  const term = `Term{ .clo = &${C} }`;
+  return caps.length === 0 ? term
+    : `${M}(${caps.map(([, n]) => n).join(", ")})`;
+}
+
 // zig_expr walks the checked term graph and prints a Zig expression. There is
 // no stack layout here: every value is a Term, so a let is a block and a call
 // is a call. Anything outside this slice dies by name instead of emitting
@@ -3254,7 +3341,9 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
     case "App": {
       const m = term_spine(x);
       if (m.k === CLO_APPLY) {
-        return die("the zig target does not handle a closure application yet");
+        // a call of a Term that is not a known def: run it through the
+        // trampoline rather than calling it, as the JS lane does
+        return `run_val(run_clo(${zig_expr(sc, m.xs[0])}, ${zig_expr(sc, m.xs[1])}))`;
       }
       if (m.k !== null) {
         return zig_call(sc, m.k, m.xs);
@@ -3334,7 +3423,9 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
     case "Mat": {
       return die("the zig target does not handle a match outside a tail position yet");
     }
-    case "Lam":
+    case "Lam": {
+      return zig_lam(sc, x, ty);
+    }
     case "Efq": {
       return die(`the zig target does not handle ${x.$} yet`);
     }
@@ -3576,9 +3667,9 @@ function zig_def(k: Name, def: Bend.Def): string {
 // The trampoline is reachability-scoped exactly as js_lib scopes it: a def is
 // wrapped in run_loop only when its tail calls transitively reach CLO_APPLY.
 // No blanket wrap: a def whose tail calls stay inside its cycle is a $pc loop,
-// and one that leaves it is an ordinary call. Closure applications are Phase 5
-// (they die in zig_expr), so the set is empty in this slice; if it ever is not,
-// the def dies by name rather than being wrapped blind.
+// and one that leaves it is an ordinary call. A closure application in a def
+// needs no wrapper either: zig_expr runs it to a value with `run_val`, so the
+// def still returns a Term and the trampoline is entered and left inside it.
 export function zig_lib(book: Bend.Book): string {
   FL = file_new(book, "zig");
   if (FL.tgt !== "zig") {
@@ -3586,16 +3677,17 @@ export function zig_lib(book: Bend.Book): string {
   }
   file_book(["main"]);
   ZIG_UID = 0;
-  const jumps = graph_close(new Set([CLO_APPLY]), [...FL.tails]
-    .flatMap(([k, ts]) => [...ts].map((t) => [t, k])));
-  const defs = done_defs(fun_runs).map(([k, def]) => jumps.has(k)
-    ? die(`the zig target does not handle a def whose tail calls reach a`
-      + ` closure application yet: ${k}`) : zig_def(k, def));
+  ZIG_SITE = 0;
+  ZIG_CLOS = [];
+  // A closure application needs no trampoline wrapper: zig_expr runs it to a
+  // value with `run_val`, so every def still returns a Term.
+  const defs = done_defs(fun_runs).map(([k, def]) => zig_def(k, def));
+  const clos = ZIG_CLOS.join("\n\n");
   const main = name_id("bend_", "main");
   const runtime = fs.readFileSync(new URL("./zig/runtime.zig", import.meta.url),
     "utf8");
   PROBES.length = 1;
-  return `${runtime}\n// Program\n// =======\n\n${defs.join("\n\n")}\n\n`
+  return `${runtime}\n// Program\n// =======\n\n${defs.join("\n\n")}\n\n${clos}\n\n`
     + `fn bend_entry() callconv(.c) u32 {\n`
     + `    const v = ${main}();\n`
     + `    return switch (v) {\n`
