@@ -258,10 +258,14 @@ Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
     + ` else zig_u32t(zig_u32($0) / zig_u32($1)))`,
   mod: `(if (zig_u32($1) == 0) $0`
     + ` else zig_u32t(zig_u32($0) % zig_u32($1)))`,
-  shln: `(if (zig_u32($1) >= 32) zig_u32t(0) else zig_u32t(zig_u32($0)`
-    + ` << @as(u5, @intCast(zig_u32($1)))))`,
-  shrn: `(if (zig_u32($1) >= 32) zig_u32t(0) else zig_u32t(zig_u32($0)`
-    + ` >> @as(u5, @intCast(zig_u32($1)))))`,
+  // `shln`/`shrn` take their count as a Nat (`base.bend`), so the count is
+  // read with `zig_nat`; `zig_u32` here read the wrong union field and only
+  // looked right in a release build, where the low word of a Nat happens to
+  // sit where a u32 would.
+  shln: `(if (zig_nat($1) >= 32) zig_u32t(0) else zig_u32t(zig_u32($0)`
+    + ` << @as(u5, @intCast(zig_nat($1)))))`,
+  shrn: `(if (zig_nat($1) >= 32) zig_u32t(0) else zig_u32t(zig_u32($0)`
+    + ` >> @as(u5, @intCast(zig_nat($1)))))`,
   from_nat: `zig_u32t(@truncate(zig_nat($0)))`,
   to_nat: `zig_natt(zig_u32($0))`,
   not: `zig_u32t(~zig_u32($0))`,
@@ -301,6 +305,10 @@ Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
 Object.assign(OPERATIONS, {
   "U32.to_f32": { ...OPERATIONS["U32.to_f32"],
     ZIG: "zig_f32t(@floatFromInt(zig_u32($0)))" },
+  // `U32.show` is a base.bend def that builds a cons-list of `Char`; the Zig
+  // lane holds a `String` as a `[]const u8`, so that def has no shape here.
+  // No C or JS field: `has` is false for those lanes, which keep the def.
+  "U32.show": { ZIG: "zig_str(u32_show(zig_u32_buf_get(), zig_u32($0)))" },
 });
 
 // Optimized
@@ -1333,7 +1341,15 @@ function file_book(roots: Name[]): void {
       }
     }
     if (def_foreign(tld)) {
-      effect_src(d, tld);
+      // The Zig lane reads no foreign source at all: tier 1 is a host import
+      // declared in the prelude, tier 2 is out of scope and says so.
+      if (is_zig()) {
+        if (!(Bend.name_key(d) in ZIG_EFF)) {
+          zig_tier2(d);
+        }
+      } else {
+        effect_src(d, tld);
+      }
     }
     if (!done_live(tld)) {
       continue;
@@ -3231,6 +3247,73 @@ function zig_tag(k: Name): number {
   return Object.keys(FL.book.ctrs).indexOf(k) + 1;
 }
 
+// Effects, tier 1
+// ---------------
+
+// The four effects that need no operating system. Each one is a host import:
+// a `wasm32-freestanding` module has no imports unless it declares them, so
+// `zig_lib` prints an `extern "env"` declaration for each and the host running
+// the wasm supplies the body (`tools/run_zig_wasm.mjs`).
+//
+// The call is emitted eagerly at the Bend call site, in place of the partial
+// application the JS lane builds: there is no IO runtime on the far side of a
+// freestanding module, so there is no continuation to hand back. Every
+// benchmark's `main` ends in exactly one of these, which is what makes that
+// sound here.
+const ZIG_EFF: Record<Name, string> = Object.setPrototypeOf({
+  "IO.print": "io_print_term",
+  "IO.print_err": "io_print_err_term",
+  "IO.write": "io_write_term",
+  "IO.random_u32": "io_random_u32_term",
+}, null);
+
+// Everything else in `bend2/effs/` needs an operating system: files, clocks,
+// sockets, processes, threads. Phase 8, and named rather than called
+// "unsupported" so the message says which tier it does run on.
+function zig_tier2(k: Name): never {
+  return die(`${Bend.name_key(k)} needs the native (cpu) tier`);
+}
+
+// The declarations and thunks `zig_lib` prints ahead of the program. The
+// pointer/length shape keeps the ABI free of Zig types: the host reads a
+// `Uint8Array` view over the wasm memory and decodes it as UTF-8.
+const ZIG_EFF_PRELUDE = `// Effects
+// =======
+//
+// A freestanding module has no imports unless it declares them. The host
+// supplies these four under the \`env\` module; see tools/run_zig_wasm.mjs.
+extern "env" fn io_print(ptr: [*]const u8, len: usize) void;
+extern "env" fn io_print_err(ptr: [*]const u8, len: usize) void;
+extern "env" fn io_write(ptr: [*]const u8, len: usize) void;
+extern "env" fn io_random_u32() u32;
+
+const io_nl = [1]u8{'\\n'};
+
+fn io_print_term(t: Term) Term {
+    const s = io_bytes(t);
+    io_print(s.ptr, s.len);
+    io_print(&io_nl, io_nl.len);
+    return Term{ .unit = {} };
+}
+
+fn io_print_err_term(t: Term) Term {
+    const s = io_bytes(t);
+    io_print_err(s.ptr, s.len);
+    io_print_err(&io_nl, io_nl.len);
+    return Term{ .unit = {} };
+}
+
+fn io_write_term(t: Term) Term {
+    const s = io_bytes(t);
+    io_write(s.ptr, s.len);
+    return Term{ .unit = {} };
+}
+
+fn io_random_u32_term() Term {
+    return Term{ .u32 = io_random_u32() };
+}
+`;
+
 function zig_nest(s: string, n: number): string {
   return s.replace(/\n/g, "\n" + " ".repeat(n));
 }
@@ -3319,10 +3402,10 @@ function zig_lam(sc: Scope, x: Of<"Lam">, ty0: HTerm | null): string {
   if (caps.length > 0) {
     decls.push(`fn ${M}(${ps.join(", ")}) Term {\n`
       + `${caps.map((_, j) => `    ${V}.f${j} = c${j};`).join("\n")}\n`
-      + `    return Term{ .clo = &${C} };\n}`);
+      + `    return Term{ .clo = ${C} };\n}`);
   }
   ZIG_CLOS.push(decls.join("\n"));
-  const term = `Term{ .clo = &${C} }`;
+  const term = `Term{ .clo = ${C} }`;
   return caps.length === 0 ? term
     : `${M}(${caps.map(([, n]) => n).join(", ")})`;
 }
@@ -3347,6 +3430,12 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
       }
       if (m.k !== null) {
         return zig_call(sc, m.k, m.xs);
+      }
+      if (m.t.$ === "Ref" && ZIG_EFF[Bend.name_key(m.t.k)] !== undefined) {
+        // A tier-1 effect is applied to one fewer argument than its def has
+        // doms: the continuation is the last one, and the Zig lane has no IO
+        // runtime to hand it to. `zig_call` emits the host call eagerly.
+        return zig_call(sc, m.t.k, m.args);
       }
       if (m.t.$ === "Ref" && OPERATIONS[m.t.k] !== undefined) {
         // An intrinsic is not a def that runs, so term_spine leaves m.k null
@@ -3386,7 +3475,10 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
       const flds = ctr_flds(x).map((f) => zig_expr(sc, f));
       const fs = flds.length === 0 ? "&.{}" : flds.length === 1
         ? `&.{${flds[0]}}` : `&.{ ${flds.join(", ")} }`;
-      return `Term{ .ctr = &.{ .tag = ${zig_tag(x.k)}, .flds = ${fs} } }`;
+      // The node is a value (`Term.ctr` is a `Ctr`, not a pointer) and the
+      // fields are COPIED into a heap block by `zig_ctrn`, so the slice never
+      // points at this frame's temporary. A zero-field constructor is rodata.
+      return `zig_ctrn(${zig_tag(x.k)}, ${fs})`;
     }
     case "Let": {
       const o = term_open(x);
@@ -3440,6 +3532,10 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
 // narrower def in the same cycle pads with a unit.
 function zig_call(sc: Scope, k: Name, args: HTerm[]): string {
   const xs = args.map((a) => zig_expr(sc, a));
+  const eff = ZIG_EFF[Bend.name_key(k)];
+  if (eff !== undefined) {
+    return `${eff}(${xs.join(", ")})`;
+  }
   const it = intr_of(k);
   if (it) {
     const z = it.ZIG;
@@ -3554,11 +3650,20 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
     return die("the zig target does not handle effects yet");
   }
   const rest = args.slice(1);
-  const arm = (h: HTerm, fs: string[]): string => {
+  // `pre` runs before the arm body: the field bindings, then the release of
+  // the scrutinee's field block. A Bend value is linear, so a constructor is
+  // spent once its fields have been copied out — that is the whole reason the
+  // heap reuses cells instead of growing without bound.
+  const arm = (h: HTerm, fs: string[], pre: string[] = []): string => {
     const lines: string[] = [];
     const fx = { ...sc, fresh: new Map() };
     zig_func(fx, h, null, [...fs, ...rest], lc, lines);
-    return lines.join("\n");
+    const body = lines.join("\n");
+    // A bound field the arm does not mention is still a `const`, and Zig
+    // refuses an unused one: discard exactly those, as `zig_def` does.
+    const disc = fs.filter((f) => !new RegExp(`\\b${f}\\b`).test(body))
+      .map((f) => `_ = ${f};`);
+    return [...pre, ...disc, body].join("\n");
   };
   if (rows !== null) {
     if (adt.k !== "Nat" && adt.k !== "U32" && adt.k !== "F32") {
@@ -3577,21 +3682,28 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
     if (last[0] !== null) {
       die("the zig target does not handle a match with no default arm yet");
     }
-    let text = `else {\n${zig_lines(last[1], 4)}\n}`;
+    // `} else if (` and not `} if (`: the latter is the same two statements to
+    // Zig but `zig fmt` splits it, so `zig fmt --check` failed on every def with
+    // a two-row Nat match.
+    let text = `{\n${zig_lines(last[1], 4)}\n}`;
     for (let i = chain.length - 1; i >= 0; i--) {
       const [cond, body] = chain[i];
-      text = `if (${cond}) {\n${zig_lines(body, 4)}\n} ${text}`;
+      text = `if (${cond}) {\n${zig_lines(body, 4)}\n} else ${text}`;
     }
     return void out.push(text);
   }
   const arms = mat_ctrs(x, adt);
   const prongs = arms.map(([k, h]) => {
     if (k === "" || k === "_") {
-      return `    else => {\n${zig_lines(arm(h, []), 8)}\n    },`;
+      return `    else => {\n${zig_lines(arm(h, [], [`heap_release(${s});`]), 8)}\n    },`;
     }
     const n = ctr_live(FL.book.ctrs[k]).length;
-    const fs = [...Array(n).keys()].map((j) => `${s}.ctr.flds[${j}]`);
-    return `    ${zig_tag(k)} => {\n${zig_lines(arm(h, fs), 8)}\n    },`;
+    const fs = [...Array(n).keys()].map((j) => `${s}_f${j}`);
+    const pre = [
+      ...fs.map((f, j) => `const ${f} = ${s}.ctr.flds[${j}];`),
+      `heap_release(${s});`,
+    ];
+    return `    ${zig_tag(k)} => {\n${zig_lines(arm(h, fs, pre), 8)}\n    },`;
   });
   if (arms.every(([k]) => k !== "" && k !== "_")) {
     prongs.push("    else => unreachable,");
@@ -3612,7 +3724,12 @@ function zig_def(k: Name, def: Bend.Def): string {
     return "";
   }
   if (def_foreign(def)) {
-    return die("the zig target does not handle a foreign def yet");
+    // A tier-1 effect is emitted at its call site by `zig_call`; there is no
+    // def to print. A tier-2 effect has no place here at all.
+    if (Bend.name_key(k) in ZIG_EFF) {
+      return "";
+    }
+    return zig_tier2(k);
   }
   const sc = scope_new();
   sc.seg.def = k;
@@ -3681,13 +3798,14 @@ export function zig_lib(book: Bend.Book): string {
   ZIG_CLOS = [];
   // A closure application needs no trampoline wrapper: zig_expr runs it to a
   // value with `run_val`, so every def still returns a Term.
-  const defs = done_defs(fun_runs).map(([k, def]) => zig_def(k, def));
+  const defs = done_defs(fun_runs).map(([k, def]) => zig_def(k, def))
+    .filter((d) => d !== "");
   const clos = ZIG_CLOS.join("\n\n");
   const main = name_id("bend_", "main");
   const runtime = fs.readFileSync(new URL("./zig/runtime.zig", import.meta.url),
     "utf8");
   PROBES.length = 1;
-  return `${runtime}\n// Program\n// =======\n\n${defs.join("\n\n")}\n\n${clos}\n\n`
+  return `${runtime}\n${ZIG_EFF_PRELUDE}\n// Program\n// =======\n\n${defs.join("\n\n")}\n\n${clos}${clos === "" ? "" : "\n\n"}`
     + `fn bend_entry() callconv(.c) u32 {\n`
     + `    const v = ${main}();\n`
     + `    return switch (v) {\n`

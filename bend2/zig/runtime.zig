@@ -2,10 +2,24 @@
 //! into, ported from `RuntimeJs` (`RUNTIME` in `bend2/comp.ts`) with the same
 //! observable semantics, plus a trampoline in place of tail calls.
 //!
-//! This is a library for `wasm32-freestanding`: no allocator, no fds, no argv,
-//! no effects. It is deliberately small — the C runtime's bulk is its parallel
+//! This is a library for `wasm32-freestanding`: no fds, no argv, no host, and no
+//! OS allocator. It is deliberately small — the C runtime's bulk is its parallel
 //! allocator, threads and GPU, none of which exist here, and `RuntimeJs` is 496
 //! lines of JavaScript whose object model a native `Term` does not need.
+//!
+//! Memory is owned here, in three tiers (see "Memory" below):
+//!
+//!   * `Term.ctr` and `Term.clo` are VALUES, not pointers. A constructor node
+//!     has a stable home the moment it is built, so nothing dangles when the
+//!     building frame returns.
+//!   * a constructor's FIELDS are the only thing that needs an owner, and they
+//!     get one: a block of `Term` cells from the fixed heap, with a free list
+//!     per block length so a search loop reuses cells instead of growing.
+//!   * a zero-field constructor is comptime/static (`EMPTY_CTRS`): no cell, no
+//!     owner needed.
+//!
+//! Exhaustion is a `Step.fail` (`.fail = ERR_HEAP`), never a panic and never
+//! UB: the heap latches the failure and `run_loop` turns it into a fail-stop.
 //!
 //! `wasm32` has no tail calls (`@call(.always_tail)` refuses to compile for the
 //! target, and the C runtime's `musttail` has no equivalent), so `run_loop` is
@@ -61,6 +75,8 @@ pub const RuntimeError = error{
     ArrayTooDeep,
     /// `array_node_len` on halves of different length.
     ArrayNodeLenMismatch,
+    /// The fixed heap has no free block of the requested length.
+    OutOfMemory,
 };
 
 /// The fail-stop text of an error, as `RuntimeJs` would have thrown it.
@@ -69,23 +85,33 @@ pub fn err_text(e: anyerror) []const u8 {
         error.NatPastMax => ERR_NAT_MAX,
         error.NotAHostNat => ERR_NAT_IN,
         error.ArrayTooDeep => ERR_ARRAY_DEPTH,
+        error.OutOfMemory => ERR_HEAP,
         else => ERR_FAIL_STOP,
     };
 }
 
 /// A runtime value. The tagged union is the deliberate choice: no pointer
 /// tagging, no minimisation, no NaN boxing.
+///
+/// `ctr` and `clo` are INLINE. Bend's types are closed sums with statically
+/// known fields, so a constructor is a value Zig can hold: `Ctr` is a `u32`
+/// tag plus a slice, `Clo` is two pointers, and neither recurses by value.
+/// This is what kills the dangling-constructor bug by construction — the node
+/// no longer lives in the frame of whoever built it.
+///
+/// The only pointer left inside a `Term` is a `Ctr`'s `flds` slice, and that
+/// memory is owned by the heap below (or is the zero-length comptime slice).
 pub const Term = union(enum) {
     u32: u32,
     f32: f32,
     nat: u64,
     str: []const u8,
-    ctr: *const Ctr,
-    clo: *const Clo,
+    ctr: Ctr,
+    clo: Clo,
     unit: void,
 };
 
-/// A constructor: a tag and its fields.
+/// A constructor: a tag and its fields. The fields are the only owned part.
 pub const Ctr = struct { tag: u32, flds: []const Term };
 
 /// A closure: a code pointer and the environment it closes over.
@@ -97,7 +123,7 @@ pub const Clo = struct {
 /// One step of a run: a value, a tail call to perform, or a fail-stop.
 pub const Step = union(enum) {
     value: Term,
-    tail: struct { f: *const Clo, x: Term },
+    tail: struct { f: Clo, x: Term },
     fail: []const u8,
 };
 
@@ -106,19 +132,26 @@ pub const Step = union(enum) {
 /// `RuntimeJs` normalises the target here (`f.j?.f === f ? f.j : f`) because
 /// `run_clo` wraps a function in an arrow; a `Clo` here is already the bare
 /// pointer, so there is nothing to normalise.
-pub fn run_tail(f: *const Clo, x: Term) Step {
+pub fn run_tail(f: Clo, x: Term) Step {
     return .{ .tail = .{ .f = f, .x = x } };
 }
 
 /// The trampoline: `RuntimeJs`'s `while (r.$ === "$JMP") r = r.f(r.x)`, as a
 /// `while` over one `Step`. One frame, however many tail steps, because wasm32
 /// has no tail calls to lean on.
+///
+/// A heap that ran out mid-step latches the failure instead of panicking; the
+/// next turn of the loop turns it into `.fail = ERR_HEAP`, so exhaustion is a
+/// fail-stop the caller can observe, exactly like any other runtime error.
 pub fn run_loop(first: Step) Step {
     var step = first;
     while (true) {
         switch (step) {
             .value, .fail => return step,
-            .tail => |t| step = t.f.f(t.f.env, t.x) catch |e| return .{ .fail = err_text(e) },
+            .tail => |t| {
+                step = t.f.f(t.f.env, t.x) catch |e| return .{ .fail = err_text(e) };
+                if (arena().exhausted) return .{ .fail = ERR_HEAP };
+            },
         }
     }
 }
@@ -138,6 +171,194 @@ pub fn run_val(first: Step) Term {
 /// `Term`, so the emitter never has to name `Clo` or reach inside the union.
 pub fn run_clo(f: Term, x: Term) Step {
     return run_tail(f.clo, x);
+}
+
+// Memory
+// ======
+
+/// The fail-stop text of an exhausted heap.
+pub const ERR_HEAP: []const u8 = "bend: the runtime heap is exhausted";
+
+/// The most fields a block may hold and still be recycled. A longer block is
+/// still allocated, and simply kept to the end of the program: a constructor
+/// with more than this many fields is a record, not a search node.
+pub const HEAP_MAX_FIELDS: usize = 32;
+
+/// The cells a program's heap holds. `Term` is 24 bytes, so this is 1.5 MiB of
+/// static, zero-filled memory — no `page_allocator`, no `mmap`, no host, which
+/// is the only kind of backing a `wasm32-freestanding` module can have.
+///
+/// It is a heap, not a bump arena: `merkle` and `queens` each allocate far more
+/// cells over a run than fit here at once, and they fit because cells come
+/// back. A never-free arena sized for them would be hundreds of megabytes.
+pub const HEAP_CELLS: usize = 1 << 16;
+
+const NONE: usize = std.math.maxInt(usize);
+
+/// A fixed heap of `Term` cells with one free list per block length.
+///
+/// Allocate: pop the free list for that exact length, else bump the frontier.
+/// Release: push back on the same list. A block is never split and never
+/// coalesced, so a block of `n` fields is interchangeable with any other of
+/// `n` — which is all the emitter needs, because field counts are static.
+///
+/// `live` counts live BLOCKS, not cells, so "no leak" is one integer: build a
+/// structure, release it, and `live` is back to where it started.
+pub const Heap = struct {
+    cells: []Term,
+    /// The bump frontier: cells below it have been handed out at least once.
+    top: usize = 0,
+    /// `free[n]` is the head of the free list of `n`-cell blocks, as a cell
+    /// index; the head cell's `.nat` is the next index.
+    free: [HEAP_MAX_FIELDS + 1]usize = @splat(NONE),
+    live: usize = 0,
+    peak: usize = 0,
+    /// Set when an allocation could not be served. `run_loop` reads it.
+    exhausted: bool = false,
+
+    pub fn alloc(self: *Heap, n: usize) RuntimeError![]Term {
+        if (n == 0) return &.{};
+        if (n <= HEAP_MAX_FIELDS) {
+            const head = self.free[n];
+            if (head != NONE) {
+                self.free[n] = @intCast(self.cells[head].nat);
+                self.note_alloc();
+                return self.cells[head..][0..n];
+            }
+        }
+        if (self.top + n > self.cells.len) {
+            self.exhausted = true;
+            return error.OutOfMemory;
+        }
+        const b = self.cells[self.top..][0..n];
+        self.top += n;
+        self.note_alloc();
+        return b;
+    }
+
+    /// Give a block back. A zero-length block is the comptime empty slice and
+    /// is not ours; a block past `HEAP_MAX_FIELDS` is kept.
+    pub fn release(self: *Heap, b: []const Term) void {
+        if (b.len == 0) return;
+        if (self.live > 0) self.live -= 1;
+        if (b.len > HEAP_MAX_FIELDS) return;
+        const at = @intFromPtr(b.ptr);
+        const base = @intFromPtr(self.cells.ptr);
+        if (at < base or at >= base + self.cells.len * @sizeOf(Term)) return;
+        const i = (at - base) / @sizeOf(Term);
+        self.cells[i] = .{ .nat = @intCast(self.free[b.len]) };
+        self.free[b.len] = i;
+    }
+
+    /// Forget every live block. The emitted program calls this once per entry,
+    /// so a second run in the same module starts from an empty heap.
+    pub fn reset(self: *Heap) void {
+        self.top = 0;
+        self.free = @splat(NONE);
+        self.live = 0;
+        self.peak = 0;
+        self.exhausted = false;
+    }
+
+    fn note_alloc(self: *Heap) void {
+        self.live += 1;
+        if (self.live > self.peak) self.peak = self.live;
+    }
+
+    // An `Allocator`-shaped face: `alloc(Term, n)` / `free(block)` over a
+    // `std.mem.Allocator`, so the heap composes with ordinary Zig code.
+    // Alignment above `@alignOf(Term)` is refused rather than mis-served, and
+    // `resize` only shrinks in place (the block classes are exact).
+
+    const vtable = std.mem.Allocator.VTable{
+        .alloc = alloc_bytes,
+        .resize = resize_bytes,
+        .remap = remap_bytes,
+        .free = free_bytes,
+    };
+
+    fn cells_for(len: usize) usize {
+        return (len + @sizeOf(Term) - 1) / @sizeOf(Term);
+    }
+
+    fn alloc_bytes(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+        if (alignment.toByteUnits() > @alignOf(Term)) return null;
+        const self: *Heap = @ptrCast(@alignCast(ctx));
+        const b = self.alloc(cells_for(len)) catch return null;
+        return @ptrCast(b.ptr);
+    }
+
+    fn resize_bytes(_: *anyopaque, memory: []u8, _: std.mem.Alignment, new_len: usize, _: usize) bool {
+        return cells_for(new_len) <= cells_for(memory.len);
+    }
+
+    fn remap_bytes(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
+        if (!resize_bytes(ctx, memory, alignment, new_len, ret)) return null;
+        return memory.ptr;
+    }
+
+    fn free_bytes(ctx: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
+        const self: *Heap = @ptrCast(@alignCast(ctx));
+        const p: [*]Term = @ptrCast(@alignCast(memory.ptr));
+        self.release(p[0..cells_for(memory.len)]);
+    }
+
+    /// This heap as a `std.mem.Allocator`.
+    pub fn allocator(self: *Heap) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+};
+
+var heap_cells: [HEAP_CELLS]Term = undefined;
+var heap_state: Heap = .{ .cells = &heap_cells };
+
+/// The program's heap. The emitted code is single-threaded (`wasm32` with no
+/// threads), so one heap per module is the whole ownership story.
+pub fn arena() *Heap {
+    return &heap_state;
+}
+
+/// Free a constructor's field block. The emitted code calls this the moment a
+/// match has copied the fields out into locals: a Bend value is linear, so a
+/// scrutinee is spent once it has been taken apart.
+pub fn heap_release(t: Term) void {
+    switch (t) {
+        .ctr => |c| arena().release(c.flds),
+        else => {},
+    }
+}
+
+/// The largest tag `EMPTY_CTRS` covers.
+pub const EMPTY_TAG_MAX: usize = 2048;
+
+/// Every zero-field constructor, one per tag, at comptime: a `Bool`, a
+/// `Stat0{}` and the like need no cell and no owner, so they never touch the
+/// heap.
+const EMPTY_CTRS: [EMPTY_TAG_MAX]Ctr = blk: {
+    @setEvalBranchQuota(4 * EMPTY_TAG_MAX);
+    var t: [EMPTY_TAG_MAX]Ctr = undefined;
+    for (&t, 0..) |*c, i| c.* = .{ .tag = @intCast(i), .flds = &.{} };
+    break :blk t;
+};
+
+/// A zero-field constructor by RUNTIME tag (a match arm's `Stat0{}`, whose tag
+/// the emitter may only know at runtime). No allocation: the node is rodata.
+pub fn zig_ctr_at(tag: u32) Term {
+    if (tag >= EMPTY_TAG_MAX) return .{ .unit = {} };
+    return .{ .ctr = EMPTY_CTRS[tag] };
+}
+
+/// A constructor built from runtime fields: the fields are COPIED into a heap
+/// block, so the node outlives the frame that built it and the slice never
+/// points at a stack temporary. A zero-field constructor takes the rodata one.
+///
+/// Exhaustion does not panic: it returns `.unit` and latches `exhausted`, which
+/// `run_loop` reports as `Step.fail`.
+pub fn zig_ctrn(tag: u32, flds: []const Term) Term {
+    if (flds.len == 0) return zig_ctr_at(tag);
+    const owned = arena().alloc(flds.len) catch return .{ .unit = {} };
+    @memcpy(owned, flds);
+    return .{ .ctr = .{ .tag = tag, .flds = owned } };
 }
 
 // Nat
@@ -537,12 +758,17 @@ pub fn zig_natt(x: u64) Term {
 }
 
 /// A constructor with no fields, by tag: True and False arrive this way.
-pub fn zig_ctr(tag: u32) Term {
-    return .{ .ctr = &.{ .tag = tag, .flds = &.{} } };
+///
+/// `tag` is comptime on purpose. `&.{ … }` is only placed in static memory
+/// when every field is comptime-known; with a runtime tag Zig builds it in the
+/// function's frame and the returned pointer dangles, so the caller reads
+/// whatever the stack held next (a `zig_bool` came back as tag 83521).
+pub fn zig_ctr(comptime tag: u32) Term {
+    return .{ .ctr = .{ .tag = tag, .flds = &.{} } };
 }
 
-pub fn zig_bool(b: bool, t_tag: u32, f_tag: u32) Term {
-    return zig_ctr(if (b) t_tag else f_tag);
+pub fn zig_bool(b: bool, comptime t_tag: u32, comptime f_tag: u32) Term {
+    return if (b) zig_ctr(t_tag) else zig_ctr(f_tag);
 }
 
 /// A string term, borrowed from the caller's buffer.
@@ -556,6 +782,48 @@ var zig_show_buf: [64]u8 = undefined;
 
 pub fn zig_buf() []u8 {
     return &zig_show_buf;
+}
+
+/// The one scratch buffer `U32.show` formats into. Kept apart from
+/// `zig_show_buf` so a `U32.show` nested inside an `F32.show` cannot clobber
+/// it; ten digits and a sign is the widest a u32 spells.
+var zig_u32_buf: [16]u8 = undefined;
+
+pub fn zig_u32_buf_get() []u8 {
+    return &zig_u32_buf;
+}
+
+/// `U32.show` as `RuntimeJs` spells it: the plain decimal, no padding.
+///
+/// The base.bend def builds a cons-list of `Char`, and the Zig lane holds a
+/// `String` as a `[]const u8`, so that def has no representation here; the
+/// emitter routes `U32.show` to this instead. `buf` must hold 16 bytes.
+pub fn u32_show(buf: []u8, x: u32) []const u8 {
+    if (buf.len < 16) return "";
+    if (x == 0) {
+        buf[0] = '0';
+        return buf[0..1];
+    }
+    var tmp: [10]u8 = undefined;
+    var n: usize = 0;
+    var v = x;
+    while (v != 0) : (v /= 10) {
+        tmp[n] = '0' + @as(u8, @intCast(v % 10));
+        n += 1;
+    }
+    var i: usize = 0;
+    while (i < n) : (i += 1) buf[i] = tmp[n - 1 - i];
+    return buf[0..n];
+}
+
+/// The bytes an effect writes for a term. A `String` is a `[]const u8` in this
+/// lane; anything else writes nothing rather than dying, which is the same
+/// shape `bend_entry` uses for a value it cannot turn into a u32.
+pub fn io_bytes(t: Term) []const u8 {
+    return switch (t) {
+        .str => |s| s,
+        else => "",
+    };
 }
 
 /// `F32.to_u32` as the JS lane has it: a value in [1, 2^32) floors, else 0.
@@ -576,7 +844,7 @@ const Chain = struct {
         const self: *Chain = @ptrCast(@alignCast(env));
         self.steps += 1;
         if (self.steps >= self.limit) return .{ .value = x };
-        return run_tail(&chain_clo, x);
+        return run_tail(chain_clo, x);
     }
 };
 
@@ -804,7 +1072,7 @@ test "run_loop reaches a value" {
     chain_box = .{ .limit = 0 };
     try testing.expectEqual(@as(u32, 0), chain_box.steps);
     chain_box = .{ .limit = 1 };
-    const out = run_loop(run_tail(&chain_clo, .{ .nat = 7 }));
+    const out = run_loop(run_tail(chain_clo, .{ .nat = 7 }));
     switch (out) {
         .value => |v| try testing.expectEqual(@as(u64, 7), v.nat),
         else => return error.TestUnexpectedResult,
@@ -816,7 +1084,7 @@ test "run_loop reaches a value" {
 }
 
 test "run_loop turns a closure error into a fail-stop" {
-    const out = run_loop(run_tail(&boom_clo, .{ .unit = {} }));
+    const out = run_loop(run_tail(boom_clo, .{ .unit = {} }));
     switch (out) {
         .fail => |why| try testing.expectEqualStrings(ERR_NAT_MAX, why),
         else => return error.TestUnexpectedResult,
@@ -826,7 +1094,7 @@ test "run_loop turns a closure error into a fail-stop" {
 test "run_loop survives 1,000,000 consecutive tail steps" {
     chain_box = .{ .limit = 1_000_000 };
     const x = Term{ .nat = 7 };
-    const out = run_loop(run_tail(&chain_clo, x));
+    const out = run_loop(run_tail(chain_clo, x));
     // The chain threads the box's x and returns the step's input, exactly as
     // `RuntimeJs` does (`r = r.f(r.x)`); the counter is what proves it ran.
     try testing.expectEqual(@as(u32, 1_000_000), chain_box.steps);
@@ -834,4 +1102,81 @@ test "run_loop survives 1,000,000 consecutive tail steps" {
         .value => |v| try testing.expectEqual(@as(u64, 7), v.nat),
         else => return error.TestUnexpectedResult,
     }
+}
+
+// Memory tests
+// ------------
+// Two things the ownership story must prove: that running out is a fail-stop
+// and not a panic, and that a structure built and taken apart leaves the heap
+// exactly as it found it.
+
+/// A tail step that allocates on every turn, so `run_loop` can be driven into
+/// an exhausted heap without the test having to size anything by hand.
+const Hog = struct {
+    fn step(_: *anyopaque, x: Term) anyerror!Step {
+        const a = arena().alloc(2) catch return run_tail(hog_clo, x);
+        a[0] = x;
+        a[1] = .{ .nat = 1 };
+        return run_tail(hog_clo, .{ .ctr = .{ .tag = 1, .flds = a } });
+    }
+};
+
+const hog_clo = Clo{ .f = Hog.step, .env = undefined };
+
+test "an exhausted heap is a Step.fail, not a panic" {
+    arena().reset();
+    try testing.expect(!arena().exhausted);
+    const out = run_loop(run_tail(hog_clo, .{ .unit = {} }));
+    try testing.expect(arena().exhausted);
+    switch (out) {
+        .fail => |why| try testing.expectEqualStrings(ERR_HEAP, why),
+        else => return error.TestUnexpectedResult,
+    }
+    // and the allocator reports it rather than trapping
+    try testing.expectError(error.OutOfMemory, arena().alloc(HEAP_CELLS));
+    try testing.expectEqualStrings(ERR_HEAP, err_text(error.OutOfMemory));
+    arena().reset();
+    try testing.expectEqual(@as(usize, 0), arena().live);
+}
+
+test "a structure built and taken apart leaks nothing" {
+    arena().reset();
+    const start = arena().live;
+    try testing.expectEqual(@as(usize, 0), start);
+
+    // a three-field constructor, twice, exactly as the emitter builds them
+    const a = zig_ctrn(7, &.{ .{ .u32 = 1 }, .{ .u32 = 2 }, .{ .u32 = 3 } });
+    const b = zig_ctrn(8, &.{ a, .{ .nat = 9 } });
+    try testing.expectEqual(@as(usize, 2), arena().live);
+    try testing.expectEqual(@as(u32, 7), b.ctr.flds[0].ctr.tag);
+    try testing.expectEqual(@as(u32, 3), b.ctr.flds[0].ctr.flds[2].u32);
+
+    // a match copies the fields out and spends the scrutinee
+    heap_release(b);
+    heap_release(a);
+    try testing.expectEqual(start, arena().live);
+
+    // zero-field constructors never touch the heap at all
+    const z = zig_ctrn(51, &.{});
+    try testing.expectEqual(@as(u32, 51), z.ctr.tag);
+    try testing.expectEqual(@as(usize, 0), z.ctr.flds.len);
+    heap_release(z);
+    try testing.expectEqual(start, arena().live);
+
+    // a released block comes back on the free list, not from the frontier
+    const top = arena().top;
+    const c = zig_ctrn(7, &.{ .{ .u32 = 4 }, .{ .u32 = 5 }, .{ .u32 = 6 } });
+    try testing.expectEqual(top, arena().top);
+    try testing.expectEqual(@as(u32, 5), c.ctr.flds[1].u32);
+    heap_release(c);
+    try testing.expectEqual(start, arena().live);
+
+    // and the same through the `Allocator` face, so a leak shows up as a
+    // `DebugAllocator`-style count that did not return to zero
+    const al = arena().allocator();
+    const block = try al.alloc(Term, 4);
+    try testing.expectEqual(@as(usize, 1), arena().live);
+    al.free(block);
+    try testing.expectEqual(start, arena().live);
+    arena().reset();
 }
