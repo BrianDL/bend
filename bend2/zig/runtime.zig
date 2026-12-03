@@ -490,6 +490,62 @@ pub fn array_index(i: usize, len: usize) usize {
     return i & (len -% 1);
 }
 
+// Intrinsic helpers
+// -----------------
+// An intrinsic takes a field out of a Term, does the work, and wraps the
+// result back. Small on purpose: the emitter's ZIG text calls these.
+
+pub fn zig_u32(t: Term) u32 {
+    return t.u32;
+}
+
+pub fn zig_f32(t: Term) f32 {
+    return t.f32;
+}
+
+pub fn zig_nat(t: Term) u64 {
+    return t.nat;
+}
+
+pub fn zig_u32t(x: u32) Term {
+    return .{ .u32 = x };
+}
+
+pub fn zig_f32t(x: f32) Term {
+    return .{ .f32 = x };
+}
+
+pub fn zig_natt(x: u64) Term {
+    return .{ .nat = x };
+}
+
+/// A constructor with no fields, by tag: True and False arrive this way.
+pub fn zig_ctr(tag: u32) Term {
+    return .{ .ctr = &.{ .tag = tag, .flds = &.{} } };
+}
+
+pub fn zig_bool(b: bool, t_tag: u32, f_tag: u32) Term {
+    return zig_ctr(if (b) t_tag else f_tag);
+}
+
+/// A string term, borrowed from the caller's buffer.
+pub fn zig_str(s: []const u8) Term {
+    return .{ .str = s };
+}
+
+/// The one scratch buffer `F32.show` formats into; a show is consumed before
+/// the next one runs because every value is copied out of it immediately.
+var zig_show_buf: [64]u8 = undefined;
+
+pub fn zig_buf() []u8 {
+    return &zig_show_buf;
+}
+
+/// `F32.to_u32` as the JS lane has it: a value in [1, 2^32) floors, else 0.
+pub fn f32_to_u32(x: f32) u32 {
+    return if (x >= 1 and x < 4294967296) @intFromFloat(@floor(x)) else 0;
+}
+
 // Tests
 // =====
 

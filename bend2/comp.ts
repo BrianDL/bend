@@ -238,6 +238,71 @@ const OPERATIONS: Record<string, Intr> = Object.setPrototypeOf({
   }])),
 }, null);
 
+// Zig intrinsic text. Each entry is spread over the existing row so the C and
+// JS lanes are copied untouched and only the ZIG key is added: a post-pass
+// over the generated table would eat the other lanes' text. Every value is a
+// Term, so an entry takes the field out, does the work, and wraps it back.
+// `$T`/`$F` are the book's True/False constructor tags, filled in by zig_call.
+// An op left out has no ZIG field, so intr_of refuses it by name.
+const ZIG_U32 = (o: string) => `zig_u32t(zig_u32($0) ${o} zig_u32($1))`;
+const ZIG_CMP = (o: string) => `zig_bool(zig_u32($0) ${o} zig_u32($1), $T, $F)`;
+Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
+  add: ZIG_U32("+%"), sub: ZIG_U32("-%"), and: ZIG_U32("&"),
+  or: ZIG_U32("|"), xor: ZIG_U32("^"), mul: ZIG_U32("*%"),
+  is_eq: ZIG_CMP("=="), is_ne: ZIG_CMP("!="), is_lt: ZIG_CMP("<"),
+  is_le: ZIG_CMP("<="), is_gt: ZIG_CMP(">"), is_ge: ZIG_CMP(">="),
+  is_zero: `zig_bool(zig_u32($0) == 0, $T, $F)`,
+  inc: `zig_u32t(zig_u32($0) +% 1)`,
+  dec: `zig_u32t(zig_u32($0) -% 1)`,
+  div: `(if (zig_u32($1) == 0) zig_u32t(0)`
+    + ` else zig_u32t(zig_u32($0) / zig_u32($1)))`,
+  mod: `(if (zig_u32($1) == 0) $0`
+    + ` else zig_u32t(zig_u32($0) % zig_u32($1)))`,
+  shln: `(if (zig_u32($1) >= 32) zig_u32t(0) else zig_u32t(zig_u32($0)`
+    + ` << @as(u5, @intCast(zig_u32($1)))))`,
+  shrn: `(if (zig_u32($1) >= 32) zig_u32t(0) else zig_u32t(zig_u32($0)`
+    + ` >> @as(u5, @intCast(zig_u32($1)))))`,
+  from_nat: `zig_u32t(@truncate(zig_nat($0)))`,
+  to_nat: `zig_natt(zig_u32($0))`,
+  not: `zig_u32t(~zig_u32($0))`,
+  shl: `zig_u32t(zig_u32($0) << 1)`,
+  shr: `zig_u32t(zig_u32($0) >> 1)`,
+  min: `zig_u32t(@min(zig_u32($0), zig_u32($1)))`,
+  max: `zig_u32t(@max(zig_u32($0), zig_u32($1)))`,
+}).map(([k, z]) => ["U32." + k, { ...OPERATIONS["U32." + k], ZIG: z }])));
+Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
+  or: "zig_bool(zig_u32($0) != 0 or zig_u32($1) != 0, $T, $F)",
+  and: "zig_bool(zig_u32($0) != 0 and zig_u32($1) != 0, $T, $F)",
+  xor: "zig_bool((zig_u32($0) != 0) != (zig_u32($1) != 0), $T, $F)",
+  not: "zig_bool(zig_u32($0) == 0, $T, $F)",
+}).map(([k, z]) => ["Bool." + k, { ...OPERATIONS["Bool." + k], ZIG: z }])));
+const ZIG_F32 = (o: string) => `zig_f32t(zig_f32($0) ${o} zig_f32($1))`;
+const ZIG_FCMP = (o: string) => `zig_bool(zig_f32($0) ${o} zig_f32($1), $T, $F)`;
+const ZIG_MATH = (f: string) => `zig_f32t(${f}(zig_f32($0)))`;
+Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
+  add: ZIG_F32("+"), sub: ZIG_F32("-"), mul: ZIG_F32("*"),
+  div: ZIG_F32("/"),
+  is_eq: ZIG_FCMP("=="), is_ne: ZIG_FCMP("!="), is_lt: ZIG_FCMP("<"),
+  is_le: ZIG_FCMP("<="), is_gt: ZIG_FCMP(">"), is_ge: ZIG_FCMP(">="),
+  neg: `zig_f32t(-zig_f32($0))`,
+  sqrt: ZIG_MATH("@sqrt"), exp: ZIG_MATH("@exp"), log: ZIG_MATH("@log"),
+  log2: ZIG_MATH("@log2"), log10: ZIG_MATH("@log10"),
+  sin: ZIG_MATH("@sin"), cos: ZIG_MATH("@cos"), tan: ZIG_MATH("@tan"),
+  asin: ZIG_MATH("@asin"), acos: ZIG_MATH("@acos"), atan: ZIG_MATH("@atan"),
+  sinh: ZIG_MATH("@sinh"), cosh: ZIG_MATH("@cosh"), tanh: ZIG_MATH("@tanh"),
+  floor: ZIG_MATH("@floor"), ceil: ZIG_MATH("@ceil"),
+  trunc: ZIG_MATH("@trunc"), abs: ZIG_MATH("@abs"),
+  atan2: `zig_f32t(std.math.atan2(zig_f32($0), zig_f32($1)))`,
+  bits: `zig_u32t(f32_bits(zig_f32($0)))`,
+  to_u32: `zig_u32t(f32_to_u32(zig_f32($0)))`,
+  from_nat: `zig_f32t(@floatFromInt(zig_nat($0)))`,
+  show: `zig_str(f32_show(zig_buf(), zig_f32($0)))`,
+}).map(([k, z]) => ["F32." + k, { ...OPERATIONS["F32." + k], ZIG: z }])));
+Object.assign(OPERATIONS, {
+  "U32.to_f32": { ...OPERATIONS["U32.to_f32"],
+    ZIG: "zig_f32t(@floatFromInt(zig_u32($0)))" },
+});
+
 // Optimized
 // ---------
 
@@ -3195,7 +3260,12 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
         return zig_call(sc, m.k, m.xs);
       }
       if (m.t.$ === "Ref" && OPERATIONS[m.t.k] !== undefined) {
-        return die(`the zig target does not handle the intrinsic ${m.t.k} yet`);
+        // An intrinsic is not a def that runs, so term_spine leaves m.k null
+        // and hands back the args; the JS lane calls it here too.
+        if (m.args.length === fun_of(m.t.k).live.length) {
+          return zig_call(sc, m.t.k, m.args);
+        }
+        return die("the zig target does not handle a partial application yet");
       }
       return die("the zig target does not handle a partial application yet");
     }
@@ -3279,6 +3349,15 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
 // narrower def in the same cycle pads with a unit.
 function zig_call(sc: Scope, k: Name, args: HTerm[]): string {
   const xs = args.map((a) => zig_expr(sc, a));
+  const it = intr_of(k);
+  if (it) {
+    const z = it.ZIG;
+    if (z === undefined) {
+      return die(`the zig target does not handle the intrinsic ${k} yet`);
+    }
+    return tpl(z, xs).replaceAll("$T", String(zig_tag("True")))
+      .replaceAll("$F", String(zig_tag("False")));
+  }
   const loop = loop_of(k);
   if (loop.length > 0) {
     const arity = Math.max(...loop.map((d) => fun_of(d).live.length));
@@ -3435,7 +3514,7 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
 // more than one def. A tail call inside the cycle assigns the loop variables
 // and continues; anything else returns.
 function zig_def(k: Name, def: Bend.Def): string {
-  if (OPERATIONS[k] !== undefined) {
+  if (OPERATIONS[k] !== undefined && !intr_of(k)) {
     return die(`the zig target does not handle the intrinsic ${k} yet`);
   }
   if (intr_of(k)) {
