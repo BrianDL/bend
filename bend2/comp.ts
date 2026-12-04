@@ -3371,23 +3371,21 @@ function zig_step(sc: Scope, tm: HTerm, ty0: HTerm | null): string {
   return `return .{ .value = ${zig_nest(zig_expr(sc, x, ty), 4)} };`;
 }
 
-// zig_lam turns a lambda into a `Term{ .clo = &… }`: a synthesised Zig function
+// zig_lam turns a lambda into a `Term{ .clo = … }`: a synthesised Zig function
 // of `(env, Term) Step` plus the environment it closes over.
 //
-// `wasm32-freestanding` has no allocator, so the environment is a static
-// shoebox — one struct and one `Clo` per closure site, both at file scope and
-// written at the point the lambda is created. Nothing is allocated and nothing
-// escapes the module. The cost of the choice: a site holds one live instance at
-// a time, so two closures made at the same site share their box (a site inside
-// a `$pc` loop overwrites its own environment on the next turn).
+// Each CREATION gets its own environment: the creation point is
+// `zig_clo_env(zig_lam_N, &.{…})`, which allocates a fresh heap block and
+// copies the captures into it (MB-07). Two closures made at the same site no
+// longer share a box, and a zero-capture closure stores `NO_ENV`, never
+// `undefined`. The block is never released eagerly: a `Clo` can be stored,
+// copied, passed and applied many times, so its last use is not visible here.
+// It lives to the end of the entry, where `zig_entry`'s `reset` reclaims it.
 function zig_lam(sc: Scope, x: Of<"Lam">, ty0: HTerm | null): string {
   const all = ty_all(ty0);
   const o = term_open(x);
   const id = ZIG_SITE++;
-  const T = `ZigEnv_${id}`;
-  const V = `zig_env_${id}`;
   const F = `zig_lam_${id}`;
-  const C = `zig_clo_${id}`;
   // what the body still uses of what the enclosing scope bound
   const caps: [number, string][] = [];
   for (const [i, n] of [...FL.names]) {
@@ -3415,29 +3413,15 @@ function zig_lam(sc: Scope, x: Of<"Lam">, ty0: HTerm | null): string {
     }
   }
   const fn = [caps.length === 0 ? "    _ = env;"
-    : `    const e: *const ${T} = @ptrCast(@alignCast(env));`,
+    : "    const e: [*]const Term = @ptrCast(@alignCast(env));",
   ...rest_use([o.b], o.ps[0]) === 0 ? ["    _ = x;"] : [],
-  ...caps.map((_, j) => `    const ${en[j]} = e.f${j};`),
+  ...caps.map((_, j) => `    const ${en[j]} = e[${j}];`),
   zig_lines(body, 4)].join("\n");
-  // The box is written by a small maker function rather than a `blk:` here, so
-  // the creation point is one call whatever the surrounding indentation is.
-  const M = `zig_mk_${id}`;
-  const ps = caps.map((_, j) => `c${j}: Term`);
-  const decls = caps.length === 0 ? []
-    : [`const ${T} = struct {\n${caps.map((_, j) => `    f${j}: Term,`)
-      .join("\n")}\n};`, `var ${V}: ${T} = undefined;`];
-  decls.push(`fn ${F}(env: *anyopaque, x: Term) anyerror!Step {\n${fn}\n}`,
-    `const ${C} = Clo{ .f = ${F}, .env = ${caps.length === 0 ? "undefined"
-      : `&${V}`} };`);
-  if (caps.length > 0) {
-    decls.push(`fn ${M}(${ps.join(", ")}) Term {\n`
-      + `${caps.map((_, j) => `    ${V}.f${j} = c${j};`).join("\n")}\n`
-      + `    return Term{ .clo = ${C} };\n}`);
-  }
-  ZIG_CLOS.push(decls.join("\n"));
-  const term = `Term{ .clo = ${C} }`;
-  return caps.length === 0 ? term
-    : `${M}(${caps.map(([, n]) => n).join(", ")})`;
+  ZIG_CLOS.push(`fn ${F}(env: *anyopaque, x: Term) anyerror!Step {\n${fn}\n}`);
+  // The environment block is the maker's job, so the creation point is one
+  // call whatever the surrounding indentation is — and it is the same call for
+  // a closure that captured nothing.
+  return `zig_clo_env(${F}, &.{${caps.map(([, n]) => n).join(", ")}})`;
 }
 
 // zig_expr walks the checked term graph and prints a Zig expression. There is
