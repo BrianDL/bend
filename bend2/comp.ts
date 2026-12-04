@@ -311,6 +311,36 @@ Object.assign(OPERATIONS, {
   "U32.show": { ZIG: "zig_str(u32_show(zig_u32_buf_get(), zig_u32($0)))" },
 });
 
+Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
+  add: "nat_add($0, $1)",
+  mul: "nat_mul($0, $1)",
+  sub: `zig_natt(if (zig_nat($0) < zig_nat($1)) 0`
+    + ` else zig_nat($0) - zig_nat($1))`,
+  min: "zig_natt(@min(zig_nat($0), zig_nat($1)))",
+  max: "zig_natt(@max(zig_nat($0), zig_nat($1)))",
+  is_lt: "zig_bool(zig_nat($0) < zig_nat($1), $T, $F)",
+  divmod: "nat_divmod_term($S, $0, $1)",
+}).map(([k, z]) => ["Nat." + k, { ...OPERATIONS["Nat." + k], ZIG: z }])));
+Object.assign(OPERATIONS, {
+  // `31 - clz(x | 1)`, the C lane's formula: log2 of zero is 0, not a trap.
+  "U32.log2": { ...OPERATIONS["U32.log2"],
+    ZIG: "zig_u32t(31 - @as(u32, @clz(zig_u32($0) | 1)))" },
+});
+
+// `Array` is a heap slice in this lane (`Term.arr`), so every op is ONE
+// runtime call: the ZIG text is an expression, and a `$0` written twice would
+// run its expression — and maybe allocate — twice. `$S` is the book's `Sigma`
+// tag, filled in by `zig_call` the way `$T`/`$F` are. `Array.fork`/`Array.join`
+// are base.bend defs (`(a, a)` and `a`), so they need no entry here.
+Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
+  new: "array_new($0, $1, $2)",
+  get: "array_get($0, $1, $S)",
+  get_unchecked: "array_get_unchecked($0, $1, $S)",
+  set: "array_set($0, $1, $2)",
+  size: "array_size($0, $S)",
+  swap: "array_swap($0, $1, $2, $S)",
+}).map(([k, z]) => ["Array." + k, { ...OPERATIONS["Array." + k], ZIG: z }])));
+
 // Optimized
 // ---------
 
@@ -3441,7 +3471,11 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
         // An intrinsic is not a def that runs, so term_spine leaves m.k null
         // and hands back the args; the JS lane calls it here too.
         if (m.args.length === fun_of(m.t.k).live.length) {
-          return zig_call(sc, m.t.k, m.args);
+          // `Array.new` needs the words-per-element count, which only the
+          // type knows; js_expr appends the same literal for the same reason.
+          const it = intr_of(m.t.k)!;
+          return zig_call(sc, m.t.k, it.C === null ? [...m.args,
+            Bend.Lit("U32", lay_arr(lay_el(m.all[0])).lgs)] : m.args);
         }
         return die("the zig target does not handle a partial application yet");
       }
@@ -3543,7 +3577,8 @@ function zig_call(sc: Scope, k: Name, args: HTerm[]): string {
       return die(`the zig target does not handle the intrinsic ${k} yet`);
     }
     return tpl(z, xs).replaceAll("$T", String(zig_tag("True")))
-      .replaceAll("$F", String(zig_tag("False")));
+      .replaceAll("$F", String(zig_tag("False")))
+      .replaceAll("$S", String(zig_tag("Sigma")));
   }
   const loop = loop_of(k);
   if (loop.length > 0) {
@@ -3711,6 +3746,20 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
   out.push(`switch (${s}.ctr.tag) {\n${prongs.join("\n")}\n}`);
 }
 
+// zig_region wraps a def in the Array region that owns its blocks. A `Term`
+// holds `Ctr`/`Clo` inline, so the only thing that needs an owner is a slice —
+// an Array's block. Mark on entry; on the way out, release the region unless
+// the escaping value still reaches an Array, because that one is still in use.
+function zig_region(fn: string, sig: string, params: string[],
+  body: string): string {
+  return `fn ${fn}__body(${sig}) Term {\n${body}\n}\n\n`
+    + `pub fn ${fn}(${sig}) Term {\n`
+    + `    const zig_mark = array_mark();\n`
+    + `    const zig_out = ${fn}__body(${params.join(", ")});\n`
+    + `    if (!term_has_arr(zig_out)) array_release_to(zig_mark);\n`
+    + `    return zig_out;\n}`;
+}
+
 // zig_def prints one pub fn per def, Term in and Term out. A def in a tail
 // cycle becomes the cycle's loop: loop_of groups the cycle (the same Tarjan
 // SCC js_def uses), one arm per def, $pc picking the arm when the cycle holds
@@ -3744,8 +3793,8 @@ function zig_def(k: Name, def: Bend.Def): string {
     const text = body.join("\n");
     const disc = params.filter((p) => !seen(p, text)).map((p) => `_ = ${p};`);
     const sig = params.map((p) => `${p}: Term`).join(", ");
-    return `pub fn ${fn}(${sig}) Term {\n`
-      + `${zig_lines([...disc, text].join("\n"), 4)}\n}`;
+    return zig_region(fn, sig, params,
+      zig_lines([...disc, text].join("\n"), 4));
   }
   const pc = loop.length > 1;
   const arity = Math.max(...loop.map((d) => fun_of(d).live.length));
@@ -3773,8 +3822,8 @@ function zig_def(k: Name, def: Bend.Def): string {
     : zig_lines(cases[0], 8);
   const pcv = pc ? `\n    var pc: usize = ${lc.at};` : "";
   const sig = params.map((p) => `${p}: Term`).join(", ");
-  return `pub fn ${fn}(${sig}) Term {\n${zig_lines(decls.join("\n"), 4)}`
-    + `${pcv}\n    while (true) {\n${inner}\n    }\n}`;
+  return zig_region(fn, sig, params,
+    `${zig_lines(decls.join("\n"), 4)}${pcv}\n    while (true) {\n${inner}\n    }`);
 }
 
 // zig_lib prints the runtime first, then every live def, then a wasm entry
