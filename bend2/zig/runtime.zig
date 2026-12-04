@@ -99,8 +99,9 @@ pub fn err_text(e: anyerror) []const u8 {
 /// This is what kills the dangling-constructor bug by construction — the node
 /// no longer lives in the frame of whoever built it.
 ///
-/// The only pointer left inside a `Term` is a `Ctr`'s `flds` slice, and that
-/// memory is owned by the heap below (or is the zero-length comptime slice).
+/// The pointers left inside a `Term` are a `Ctr`'s `flds` slice and a `Clo`'s
+/// `env`, and both are owned by the heap below (or, for a zero-field
+/// constructor or a zero-capture closure, are the empty rodata cell).
 pub const Term = union(enum) {
     u32: u32,
     f32: f32,
@@ -119,7 +120,9 @@ pub const Term = union(enum) {
 /// A constructor: a tag and its fields. The fields are the only owned part.
 pub const Ctr = struct { tag: u32, flds: []const Term };
 
-/// A closure: a code pointer and the environment it closes over.
+/// A closure: a code pointer and the environment it closes over. `env` is a
+/// heap block of `Term` captures (a slice's two words with no storage of its
+/// own), one block per CREATION, never released eagerly — see `zig_clo_env`.
 pub const Clo = struct {
     f: *const fn (*anyopaque, Term) anyerror!Step,
     env: *anyopaque,
@@ -409,6 +412,36 @@ pub fn zig_ctrn(tag: u32, flds: []const Term) Term {
     const owned = arena().alloc(flds.len) catch return .{ .unit = {} };
     @memcpy(owned, flds);
     return .{ .ctr = .{ .tag = tag, .flds = owned } };
+}
+
+/// The environment of a closure that captured nothing: a documented null. A
+/// synthesised zero-capture function ignores `env`, so this cell is never read
+/// — but it is a real, aligned, zero-filled `Term`, so `Clo.env` is never
+/// `undefined` and an accidental read is `.unit` rather than a dangling word.
+var no_env_cell: Term = .{ .unit = {} };
+pub const NO_ENV: *anyopaque = @ptrCast(&no_env_cell);
+
+/// A closure whose environment is a FRESH heap block holding `flds` — MB-07.
+///
+/// The block is allocated exactly like a constructor's fields (`zig_ctrn`), so
+/// two closures created at the same lambda site each get their own environment
+/// instead of overwriting one mutable static box. The synthesised function
+/// reads it as `[*]const Term`, so the block is a slice and nothing else.
+///
+/// The block is NEVER released eagerly. A `Clo` is not a value a `match`
+/// consumes: it can be stored, copied, passed and applied many times, so no
+/// point the emitter can see is its last use. Its lifetime is the entry, and
+/// `zig_entry`'s `reset` reclaims it — a deliberate, documented leak within one
+/// call, which is safe. A `heap_release` here would turn that leak into a
+/// use-after-free.
+///
+/// A zero-capture closure takes `NO_ENV`, never `undefined`. Exhaustion does
+/// not panic: it returns `.unit` and latches `exhausted`, like `zig_ctrn`.
+pub fn zig_clo_env(f: *const fn (*anyopaque, Term) anyerror!Step, flds: []const Term) Term {
+    if (flds.len == 0) return .{ .clo = .{ .f = f, .env = NO_ENV } };
+    const owned = arena().alloc(flds.len) catch return .{ .unit = {} };
+    @memcpy(owned, flds);
+    return .{ .clo = .{ .f = f, .env = @ptrCast(owned.ptr) } };
 }
 
 // Nat
@@ -1410,6 +1443,42 @@ test "a structure built and taken apart leaks nothing" {
     al.free(block);
     try testing.expectEqual(start, arena().live);
     arena().reset();
+}
+
+/// The two shapes a synthesised closure function has: one that reads its
+/// environment, and one that captured nothing and ignores it.
+fn env_read(env: *anyopaque, _: Term) anyerror!Step {
+    const e: [*]const Term = @ptrCast(@alignCast(env));
+    return .{ .value = e[0] };
+}
+
+fn env_ignore(_: *anyopaque, _: Term) anyerror!Step {
+    return .{ .value = .{ .nat = 42 } };
+}
+
+test "each closure creation gets its own env block (MB-07)" {
+    arena().reset();
+    const start = arena().live;
+
+    // one lambda site, two creations: the second must not disturb the first
+    const a = zig_clo_env(env_read, &.{.{ .nat = 10 }});
+    const b = zig_clo_env(env_read, &.{.{ .nat = 20 }});
+    try testing.expectEqual(@as(usize, 2), arena().live - start);
+    try testing.expect(a.clo.env != b.clo.env);
+    const x = run_val(run_clo(a, .{ .unit = {} }));
+    const y = run_val(run_clo(b, .{ .unit = {} }));
+    try testing.expectEqual(@as(u64, 10), x.nat);
+    try testing.expectEqual(@as(u64, 20), y.nat);
+
+    // zero captures: a documented null the function ignores, never `undefined`
+    const z = zig_clo_env(env_ignore, &.{});
+    try testing.expect(NO_ENV == z.clo.env);
+    try testing.expectEqual(@as(u64, 42), run_val(run_clo(z, .{ .unit = {} })).nat);
+    try testing.expectEqual(@as(usize, 2), arena().live - start);
+
+    // nothing was released eagerly: the entry reset is what reclaims it
+    arena().reset();
+    try testing.expectEqual(@as(usize, 0), arena().live);
 }
 
 /// What `entry_body` saw when the entry it ran inside handed it the heap.
