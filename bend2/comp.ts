@@ -274,11 +274,17 @@ Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
   min: `zig_u32t(@min(zig_u32($0), zig_u32($1)))`,
   max: `zig_u32t(@max(zig_u32($0), zig_u32($1)))`,
 }).map(([k, z]) => ["U32." + k, { ...OPERATIONS["U32." + k], ZIG: z }])));
+// A `Bool` is a CONSTRUCTOR in this lane: `True`/`False` are `.ctr` terms with
+// the book's tags, so a Bool operand must be read with `zig_bool_is` (the tag),
+// never with `zig_u32` (the `.u32` union field). `zig_u32` on a `.ctr` Term
+// reads the tag/flds words as a u32, which is nonzero for BOTH tags, so
+// `and`/`or`/`xor`/`not` all answered True whenever they should have answered
+// False (gameoflife #42: `Bool.or(is_eq(n,2), is_eq(n,3))` was always True).
 Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
-  or: "zig_bool(zig_u32($0) != 0 or zig_u32($1) != 0, $T, $F)",
-  and: "zig_bool(zig_u32($0) != 0 and zig_u32($1) != 0, $T, $F)",
-  xor: "zig_bool((zig_u32($0) != 0) != (zig_u32($1) != 0), $T, $F)",
-  not: "zig_bool(zig_u32($0) == 0, $T, $F)",
+  or: "zig_bool(zig_bool_is($0, $T) or zig_bool_is($1, $T), $T, $F)",
+  and: "zig_bool(zig_bool_is($0, $T) and zig_bool_is($1, $T), $T, $F)",
+  xor: "zig_bool(zig_bool_is($0, $T) != zig_bool_is($1, $T), $T, $F)",
+  not: "zig_bool(!zig_bool_is($0, $T), $T, $F)",
 }).map(([k, z]) => ["Bool." + k, { ...OPERATIONS["Bool." + k], ZIG: z }])));
 const ZIG_F32 = (o: string) => `zig_f32t(zig_f32($0) ${o} zig_f32($1))`;
 const ZIG_FCMP = (o: string) => `zig_bool(zig_f32($0) ${o} zig_f32($1), $T, $F)`;

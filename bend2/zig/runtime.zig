@@ -1120,6 +1120,18 @@ pub fn zig_bool(b: bool, comptime t_tag: u32, comptime f_tag: u32) Term {
     return if (b) zig_ctr(t_tag) else zig_ctr(f_tag);
 }
 
+/// Is this Bool term the `True` constructor?
+///
+/// A Bool is a CONSTRUCTOR here, not a u32: `True`/`False` are `.ctr` terms
+/// carrying the book's tags. Reading one with `zig_u32` takes the `.u32` union
+/// field of a `.ctr` — the tag and the field-slice words — which is nonzero for
+/// BOTH tags, so `Bool.and`/`or`/`xor`/`not` came out True where they should
+/// have been False (#42, gameoflife). Compare the tag, the way an emitted
+/// `match` on a Bool already does (`switch (x.ctr.tag)`).
+pub fn zig_bool_is(t: Term, comptime t_tag: u32) bool {
+    return t.ctr.tag == t_tag;
+}
+
 /// A string term, borrowed from the caller's buffer.
 pub fn zig_str(s: []const u8) Term {
     return .{ .str = s };
