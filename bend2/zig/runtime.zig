@@ -64,6 +64,12 @@ pub const ERR_NAT_IN: []const u8 = "bend: expected a Nat host number: an integer
 pub const ERR_ARRAY_DEPTH: []const u8 = "bend: an array past the deepest block class 31 (depth + log2 words per cell)";
 pub const ERR_NUM_WIDE: []const u8 = "bend: a number whose decimal spelling is wider than the runtime's digit buffer";
 pub const ERR_FAIL_STOP: []const u8 = "bend: runtime fail-stop";
+pub const ERR_IO_NOT_STRING: []const u8 =
+    "bend: io_bytes on a value that is not a String";
+pub const ERR_ENTRY_NAT: []const u8 =
+    "bend: main returned a Nat past the 32-bit exit code (2^32-1)";
+pub const ERR_ENTRY_VALUE: []const u8 =
+    "bend: main returned a value the u32 exit code cannot carry";
 
 /// Every way a primitive here can fail. `RuntimeJs` throws the matching
 /// `ERRS` text; the Zig target returns one of these and `err_text` names it.
@@ -81,6 +87,8 @@ pub const RuntimeError = error{
     NumberTooWide,
     /// The fixed heap has no free block of the requested length.
     OutOfMemory,
+    /// `io_bytes` on a term that is not a `String`.
+    NotAString,
 };
 
 /// The fail-stop text of an error, as `RuntimeJs` would have thrown it.
@@ -91,6 +99,7 @@ pub fn err_text(e: anyerror) []const u8 {
         error.ArrayTooDeep => ERR_ARRAY_DEPTH,
         error.NumberTooWide => ERR_NUM_WIDE,
         error.OutOfMemory => ERR_HEAP,
+        error.NotAString => ERR_IO_NOT_STRING,
         else => ERR_FAIL_STOP,
     };
 }
@@ -1094,14 +1103,72 @@ pub fn u32_show(buf: []u8, x: u32) []const u8 {
     return buf[0..n];
 }
 
-/// The bytes an effect writes for a term. A `String` is a `[]const u8` in this
-/// lane; anything else writes nothing rather than dying, which is the same
-/// shape `bend_entry` uses for a value it cannot turn into a u32.
-pub fn io_bytes(t: Term) []const u8 {
-    return switch (t) {
-        .str => |s| s,
-        else => "",
+/// The UTF-8 bytes of a codepoint, written into `buf` (at least 4 bytes); the
+/// length. A non-scalar Char is U+FFFD, as `str_out` writes it in the JS lane.
+pub fn io_utf8(cp: u32, buf: []u8) usize {
+    const c: u21 = if (cp < 0x110000 and (cp < 0xD800 or cp > 0xDFFF))
+        @intCast(cp) else 0xFFFD;
+    const n = std.unicode.utf8Encode(c, buf[0..4]) catch {
+        buf[0] = 0xEF;
+        buf[1] = 0xBF;
+        buf[2] = 0xBD;
+        return 3;
     };
+    return n;
+}
+
+/// Write the bytes an effect writes for a term to `sink`, or name the failure.
+///
+/// A `String` has two shapes in this lane: a `.str` (a literal, or the
+/// `[]const u8` a host edge hands in) and the `SNil`/`SCon` chain the emitter
+/// builds for a computed `String`. Both print. Anything else is
+/// `error.NotAString` — MB-11: the old version wrote nothing and returned
+/// success for every non-`.str`, and "" is also a legitimate `String`, so a
+/// silent empty line was indistinguishable from an empty answer.
+///
+/// The walk is iterative and the sink is called per chunk, so no buffer bounds
+/// the length of a printable String and no allocation can fail mid-print.
+/// `s0` and `scon` are the two `String` constructor tags, which only the
+/// emitter knows.
+/// The codepoint of a `Char` field: a `.u32`, or the one-field constructor the
+/// emitter wraps it in. Anything else is not a Char.
+fn io_char(t: Term) RuntimeError!u32 {
+    return switch (t) {
+        .u32 => |u| u,
+        .ctr => |c| if (c.flds.len == 1 and c.flds[0] == .u32)
+            c.flds[0].u32
+        else
+            error.NotAString,
+        else => error.NotAString,
+    };
+}
+
+pub fn io_bytes(sink: *const fn ([*]const u8, usize) callconv(.c) void, t: Term,
+    s0: u32, scon: u32) RuntimeError!void {
+    var cur = t;
+    while (true) switch (cur) {
+        .str => |s| {
+            sink(s.ptr, s.len);
+            return;
+        },
+        .ctr => |c| {
+            if (c.tag == s0 and c.flds.len == 0) return;
+            if (c.tag != scon or c.flds.len != 2) return error.NotAString;
+            const cp = try io_char(c.flds[0]);
+            var buf: [4]u8 = undefined;
+            const n = io_utf8(cp, &buf);
+            sink(&buf, n);
+            cur = c.flds[1];
+        },
+        else => return error.NotAString,
+    };
+}
+
+/// A value the exported `u32` exit code cannot carry is a fail-stop at the
+/// C-ABI boundary, never a plausible number: `0` is an answer too, so it may
+/// not double as "I could not represent this" (MB-12).
+pub fn bend_fail(why: []const u8) u32 {
+    @panic(why);
 }
 
 /// `F32.to_u32` as the JS lane has it: a value in [1, 2^32) floors, else 0.
@@ -1614,4 +1681,54 @@ test "an entry resets the frontier on the way in and on the way out" {
     try testing.expectEqual(@as(usize, 1), arena().peak);
 
     arena().reset();
+}
+
+// A sink for `io_bytes` that appends to a fixed buffer, so a test can read the
+// bytes back without a host.
+var sink_buf: [64]u8 = undefined;
+var sink_len: usize = 0;
+
+fn sink_write(ptr: [*]const u8, n: usize) callconv(.c) void {
+    @memcpy(sink_buf[sink_len..][0..n], ptr[0..n]);
+    sink_len += n;
+}
+
+fn sink_reset() void {
+    sink_len = 0;
+}
+
+fn sink_text() []const u8 {
+    return sink_buf[0..sink_len];
+}
+
+test "io_bytes prints a String, a cons-chain String, and names anything else" {
+    // The two shapes a String takes here, with the tags the emitter passes in.
+    const s0: u32 = 25;
+    const scon: u32 = 26;
+    const char: u32 = 24;
+
+    // A `.str`, the literal/host shape.
+    sink_reset();
+    try io_bytes(&sink_write, .{ .str = "hi" }, s0, scon);
+    try testing.expectEqualStrings("hi", sink_text());
+
+    // The `SNil`/`SCon` chain the emitter builds for a computed String: "aé".
+    sink_reset();
+    const tail = zig_ctrn(scon, &.{
+        zig_ctrn(char, &.{.{ .u32 = 0xE9 }}),
+        zig_ctrn(s0, &.{}),
+    });
+    try io_bytes(&sink_write, zig_ctrn(scon, &.{
+        zig_ctrn(char, &.{.{ .u32 = 'a' }}),
+        tail,
+    }), s0, scon);
+    try testing.expectEqualStrings("a\xc3\xa9", sink_text());
+
+    // A term that is not a String is a NAMED failure, not an empty line.
+    try testing.expectError(error.NotAString, io_bytes(&sink_write, .{ .u32 = 42 }, s0, scon));
+    try testing.expectError(error.NotAString, io_bytes(&sink_write, .{ .nat = 42 }, s0, scon));
+    try testing.expectError(error.NotAString, io_bytes(&sink_write, .{ .unit = {} }, s0, scon));
+    // A constructor of the wrong shape is not silently treated as text either.
+    try testing.expectError(error.NotAString, io_bytes(&sink_write, zig_ctrn(7, &.{.{ .u32 = 1 }}), s0, scon));
+    try testing.expectEqualStrings(ERR_IO_NOT_STRING, err_text(error.NotAString));
 }

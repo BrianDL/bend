@@ -3307,7 +3307,12 @@ function zig_tier2(k: Name): never {
 // The declarations and thunks `zig_lib` prints ahead of the program. The
 // pointer/length shape keeps the ABI free of Zig types: the host reads a
 // `Uint8Array` view over the wasm memory and decodes it as UTF-8.
-const ZIG_EFF_PRELUDE = `// Effects
+function zig_eff_prelude(): string {
+  // The two `String` constructor tags, which `io_bytes` needs to walk the
+  // `SNil`/`SCon` chain the emitter builds for a computed String (MB-11).
+  const s0 = zig_tag("SNil");
+  const scon = zig_tag("SCon");
+  return `// Effects
 // =======
 //
 // A freestanding module has no imports unless it declares them. The host
@@ -3319,23 +3324,27 @@ extern "env" fn io_random_u32() u32;
 
 const io_nl = [1]u8{'\\n'};
 
+// A term that is not a String is a fail-stop at the effect, not an empty
+// write: io_bytes names the failure and this turns it into a trap, so no
+// later effect runs and the host never sees a success value (MB-11).
+fn io_fail(e: anyerror) Term {
+    @panic(err_text(e));
+}
+
 fn io_print_term(t: Term) Term {
-    const s = io_bytes(t);
-    io_print(s.ptr, s.len);
+    io_bytes(io_print, t, ${s0}, ${scon}) catch |e| return io_fail(e);
     io_print(&io_nl, io_nl.len);
     return Term{ .unit = {} };
 }
 
 fn io_print_err_term(t: Term) Term {
-    const s = io_bytes(t);
-    io_print_err(s.ptr, s.len);
+    io_bytes(io_print_err, t, ${s0}, ${scon}) catch |e| return io_fail(e);
     io_print_err(&io_nl, io_nl.len);
     return Term{ .unit = {} };
 }
 
 fn io_write_term(t: Term) Term {
-    const s = io_bytes(t);
-    io_write(s.ptr, s.len);
+    io_bytes(io_write, t, ${s0}, ${scon}) catch |e| return io_fail(e);
     return Term{ .unit = {} };
 }
 
@@ -3343,6 +3352,7 @@ fn io_random_u32_term() Term {
     return Term{ .u32 = io_random_u32() };
 }
 `;
+}
 
 function zig_nest(s: string, n: number): string {
   return s.replace(/\n/g, "\n" + " ".repeat(n));
@@ -3838,13 +3848,25 @@ export function zig_lib(book: Bend.Book): string {
   const runtime = fs.readFileSync(new URL("./zig/runtime.zig", import.meta.url),
     "utf8");
   PROBES.length = 1;
-  return `${runtime}\n${ZIG_EFF_PRELUDE}\n// Program\n// =======\n\n${defs.join("\n\n")}\n\n${clos}${clos === "" ? "" : "\n\n"}`
+  return `${runtime}\n${zig_eff_prelude()}\n// Program\n// =======\n\n${defs.join("\n\n")}\n\n${clos}${clos === "" ? "" : "\n\n"}`
     + `fn bend_entry() callconv(.c) u32 {\n`
     + `    const v = zig_entry(${main});\n`
     + `    return switch (v) {\n`
     + `        .u32 => |n| n,\n`
-    + `        .nat => |n| @as(u32, @truncate(n)),\n`
-    + `        else => 0,\n`
+    // A `u32` answer is the ABI's own width, and `Unit` is a `main` that
+    // answers nothing: both are exact, so `0` here is a real answer or a real
+    // success and never a stand-in for "I could not represent this".
+    + `        .unit => 0,\n`
+    // A Nat fits only up to 2^32-1. Past it the answer is a NAMED fail-stop,
+    // never a truncation: the low 32 bits are a plausible, wrong number
+    // (MB-12).
+    + `        .nat => |n| if (n <= std.math.maxInt(u32))\n`
+    + `            @as(u32, @intCast(n))\n`
+    + `        else\n`
+    + `            bend_fail(ERR_ENTRY_NAT),\n`
+    // Every other arm is a value the exit code cannot carry: name it and
+    // stop, rather than answer `0`.
+    + `        else => bend_fail(ERR_ENTRY_VALUE),\n`
     + `    };\n}\n\n`
     + `comptime {\n    @export(&bend_entry, .{ .name = "main" });\n}\n`;
 }
