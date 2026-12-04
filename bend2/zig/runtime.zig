@@ -62,6 +62,7 @@ pub const ARRAY_DEPTH_MAX: u32 = 31;
 pub const ERR_NAT_MAX: []const u8 = "bend: a Nat past the largest immediate 2^48-1";
 pub const ERR_NAT_IN: []const u8 = "bend: expected a Nat host number: an integer from 0 to 2^53";
 pub const ERR_ARRAY_DEPTH: []const u8 = "bend: an array past the deepest block class 31 (depth + log2 words per cell)";
+pub const ERR_NUM_WIDE: []const u8 = "bend: a number whose decimal spelling is wider than the runtime's digit buffer";
 pub const ERR_FAIL_STOP: []const u8 = "bend: runtime fail-stop";
 
 /// Every way a primitive here can fail. `RuntimeJs` throws the matching
@@ -75,6 +76,9 @@ pub const RuntimeError = error{
     ArrayTooDeep,
     /// `array_node_len` on halves of different length.
     ArrayNodeLenMismatch,
+    /// `dec_of` on a double whose plain decimal needs more digits than `Dec`
+    /// holds: a named failure, not a truncated spelling and not a trap.
+    NumberTooWide,
     /// The fixed heap has no free block of the requested length.
     OutOfMemory,
 };
@@ -85,6 +89,7 @@ pub fn err_text(e: anyerror) []const u8 {
         error.NatPastMax => ERR_NAT_MAX,
         error.NotAHostNat => ERR_NAT_IN,
         error.ArrayTooDeep => ERR_ARRAY_DEPTH,
+        error.NumberTooWide => ERR_NUM_WIDE,
         error.OutOfMemory => ERR_HEAP,
         else => ERR_FAIL_STOP,
     };
@@ -215,6 +220,12 @@ pub const Heap = struct {
     cells: []Term,
     /// The bump frontier: cells below it have been handed out at least once.
     top: usize = 0,
+    /// Cells pinned from the END of `cells`, a second frontier that grows down.
+    /// A pinned block must outlive the Array region that allocated it (a `show`
+    /// result can be stored and read after its def returns), so
+    /// `array_release_to` — which only rewinds `top` — must not reclaim it.
+    /// `reset` alone reclaims it.
+    pin: usize = 0,
     /// `free[n]` is the head of the free list of `n`-cell blocks, as a cell
     /// index; the head cell's `.nat` is the next index.
     free: [HEAP_MAX_FIELDS + 1]usize = @splat(NONE),
@@ -244,12 +255,29 @@ pub const Heap = struct {
                 return self.cells[head..][0..n];
             }
         }
-        if (self.top + n > self.cells.len) {
+        if (self.top + n > self.cells.len - self.pin) {
             self.fail(ERR_HEAP);
             return error.OutOfMemory;
         }
         const b = self.cells[self.top..][0..n];
         self.top += n;
+        self.note_alloc();
+        return b;
+    }
+
+    /// A block whose bytes outlive the region that asked for it: it grows down
+    /// from the end of `cells`, where `array_release_to` never reaches, so a
+    /// region release cannot leave a slice pointing at reclaimed memory. Only
+    /// `reset` reclaims it — a deliberate leak within one entry, which is what
+    /// a `show` buffer is.
+    pub fn alloc_pinned(self: *Heap, n: usize) RuntimeError![]Term {
+        if (n == 0) return &.{};
+        if (self.top + self.pin + n > self.cells.len) {
+            self.fail(ERR_HEAP);
+            return error.OutOfMemory;
+        }
+        self.pin += n;
+        const b = self.cells[self.cells.len - self.pin ..][0..n];
         self.note_alloc();
         return b;
     }
@@ -272,6 +300,7 @@ pub const Heap = struct {
     /// so a second run in the same module starts from an empty heap.
     pub fn reset(self: *Heap) void {
         self.top = 0;
+        self.pin = 0;
         self.free = @splat(NONE);
         self.live = 0;
         self.peak = 0;
@@ -504,7 +533,13 @@ pub fn f32_show(buf: []u8, x: f32) []const u8 {
     var s: []const u8 = "nan";
     var p: u32 = 1;
     while (p <= 9) : (p += 1) {
-        s = sig_digits_str(a, p, &tmp);
+        s = sig_digits_str(a, p, &tmp) catch |e| {
+            // An f32's plain decimal never reaches `Dec`'s 64 digits, so this
+            // is unreachable through `F32.show` — but it is a named fail-stop
+            // rather than a panic if it ever is (MB-10).
+            arena().fail(err_text(e));
+            return buf[0..0];
+        };
         const back = std.fmt.parseFloat(f32, s) catch continue;
         if (@as(u32, @bitCast(back)) == @as(u32, @bitCast(a))) break;
     }
@@ -610,9 +645,9 @@ fn round_scaled(x: f32, k: i32) u512 {
 
 /// The p-significant-digit decimal of `a` (`> 0`), spelled as `RuntimeJs`
 /// spells it: `Number(x.toExponential(p - 1))` then `String(...)`.
-fn sig_digits_str(a: f32, p: u32, out: *[24]u8) []const u8 {
+fn sig_digits_str(a: f32, p: u32, out: *[24]u8) RuntimeError![]const u8 {
     // floor(log10 a) + 1, from the shortest spelling of a.
-    const head = dec_of(@as(f64, a));
+    const head = try dec_of(@as(f64, a));
     var k: i32 = head.n - @as(i32, @intCast(p));
     var d = round_scaled(a, k);
     const lo = pow10(p - 1);
@@ -651,11 +686,13 @@ const Dec = struct {
     n: i32,
 };
 
-fn dec_of(d: f64) Dec {
+fn dec_of(d: f64) RuntimeError!Dec {
     // Zig's `{d}` prints the shortest digits that read back as `d`, in plain
-    // decimal — never an exponent — which is the one thing needed here.
+    // decimal — never an exponent — which is the one thing needed here. A
+    // formatting failure is a NAMED failure, not `unreachable`: a panic is not
+    // a deliverable answer (MB-10).
     var plain_buf: [400]u8 = undefined;
-    const plain = std.fmt.bufPrint(&plain_buf, "{d}", .{d}) catch unreachable;
+    const plain = std.fmt.bufPrint(&plain_buf, "{d}", .{d}) catch return error.NumberTooWide;
     var out = Dec{ .neg = false, .digits = undefined, .len = 0, .n = 0 };
     var i: usize = 0;
     if (i < plain.len and (plain[i] == '-' or plain[i] == '+')) {
@@ -672,6 +709,10 @@ fn dec_of(d: f64) Dec {
             point = nd;
             continue;
         }
+        // `{d}` of an f64 can spell more digits than `Dec` holds (a subnormal
+        // double's plain decimal is 300+ characters). A value that does not fit
+        // is a named failure — never a truncation, never an out-of-bounds write.
+        if (nd >= out.digits.len) return error.NumberTooWide;
         out.digits[nd] = c;
         nd += 1;
     }
@@ -692,8 +733,8 @@ fn dec_of(d: f64) Dec {
 
 /// `String(d)` for a finite non-zero double: ECMA-262 `Number::toString`, the
 /// spelling `RuntimeJs` inherits from JavaScript.
-fn js_num_str(d: f64, out: []u8) []const u8 {
-    const dec = dec_of(d);
+fn js_num_str(d: f64, out: []u8) RuntimeError![]const u8 {
+    const dec = try dec_of(d);
     const digits = dec.digits[0..dec.len];
     const k: i32 = @intCast(dec.len);
     const n = dec.n;
@@ -967,21 +1008,34 @@ pub fn zig_str(s: []const u8) Term {
     return .{ .str = s };
 }
 
-/// The one scratch buffer `F32.show` formats into; a show is consumed before
-/// the next one runs because every value is copied out of it immediately.
-var zig_show_buf: [64]u8 = undefined;
-
-pub fn zig_buf() []u8 {
-    return &zig_show_buf;
+/// One `show`'s storage, from the heap and never released (MB-09). A
+/// `Term.str` can be stored and read after the expression that produced it, so
+/// the bytes have to live to the end of the entry — and they have to survive a
+/// *region release*, because a def returning a `String` releases its Array
+/// region on the way out and that would reclaim a plain heap block.
+/// `alloc_pinned` grows the block down from the end of the cell array, where
+/// `array_release_to` never reaches; `zig_entry`'s reset is what reclaims it.
+/// Two shows in one expression therefore get two buffers: the file-scope `var`s
+/// this replaces gave both the same array, so the second overwrote the first.
+fn show_buf(bytes: usize) []u8 {
+    const cells = (bytes + @sizeOf(Term) - 1) / @sizeOf(Term);
+    const b = arena().alloc_pinned(cells) catch {
+        arena().fail(ERR_HEAP);
+        return &.{};
+    };
+    return std.mem.sliceAsBytes(b);
 }
 
-/// The one scratch buffer `U32.show` formats into. Kept apart from
-/// `zig_show_buf` so a `U32.show` nested inside an `F32.show` cannot clobber
-/// it; ten digits and a sign is the widest a u32 spells.
-var zig_u32_buf: [16]u8 = undefined;
+/// The buffer `F32.show` formats into: 64 bytes, well past the 13 the widest
+/// f32 spelling needs. Fresh per call, so no two shows alias.
+pub fn zig_buf() []u8 {
+    return show_buf(64);
+}
 
+/// The buffer `U32.show` formats into: 16 bytes, ten digits and a sign. Fresh
+/// per call, so no two shows alias.
 pub fn zig_u32_buf_get() []u8 {
-    return &zig_u32_buf;
+    return show_buf(16);
 }
 
 /// `U32.show` as `RuntimeJs` spells it: the plain decimal, no padding.
@@ -1163,6 +1217,46 @@ test "f32_show matches RuntimeJs on captured values" {
 test "f32_show of a short buffer is empty, not truncated" {
     var small: [3]u8 = undefined;
     try testing.expectEqual(@as(usize, 0), f32_show(&small, 1e30).len);
+}
+
+// MB-09: two shows in one expression used to hand back two slices of the same
+// file-scope `var`, so the second overwrote the first. Each call now gets its
+// own heap block, and neither is released.
+test "two shows in one expression each get their own buffer" {
+    arena().reset();
+    const a = f32_show(zig_buf(), 1.5);
+    const b = f32_show(zig_buf(), 2.5);
+    try testing.expectEqualStrings("1.5", a);
+    try testing.expectEqualStrings("2.5", b);
+    const u = u32_show(zig_u32_buf_get(), 1111111);
+    const v = u32_show(zig_u32_buf_get(), 2222222);
+    try testing.expectEqualStrings("1111111", u);
+    try testing.expectEqualStrings("2222222", v);
+    arena().reset();
+}
+
+// ... and the storage outlives the Array region of the def that made it: a def
+// returning a `String` releases its region on the way out, which rewinds `top`
+// and would reclaim a plain heap block.
+test "a show buffer survives the region release of the def that made it" {
+    arena().reset();
+    const m = array_mark();
+    const s = u32_show(zig_u32_buf_get(), 424242);
+    array_release_to(m);
+    try testing.expectEqualStrings("424242", s);
+    arena().reset();
+}
+
+// MB-10: `dec_of`'s digit array is 64 bytes and an f64 outside the f32 range
+// spells more digits than that. The write is checked and the answer is a named
+// error, not a truncation and not `unreachable`.
+test "dec_of names a spelling wider than its digit buffer" {
+    const d = try dec_of(1.5);
+    try testing.expectEqualStrings("15", d.digits[0..d.len]);
+    try testing.expectEqual(@as(i32, 1), d.n);
+    try testing.expectError(error.NumberTooWide, dec_of(5e-324));
+    try testing.expectError(error.NumberTooWide, dec_of(1e-300));
+    try testing.expectEqualStrings(ERR_NUM_WIDE, err_text(error.NumberTooWide));
 }
 
 test "f32_read parses decimals, inf and nan" {
