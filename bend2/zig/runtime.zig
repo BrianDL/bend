@@ -348,7 +348,13 @@ pub const Heap = struct {
 
     /// One more owner of this block. A block that is not live cannot gain an
     /// owner: that is a named fail-stop, not a bumped count on dead cells.
+    ///
+    /// A zero-length block is the comptime empty slice (`EMPTY_CTRS`, an
+    /// empty array): it has no cells and no header, so it has no owner to
+    /// count and retaining it is a no-op — not a `ERR_RETAIN_DEAD`, which is
+    /// what a `+`-duplicated `True{}` would otherwise latch.
     pub fn retain(self: *Heap, b: []const Term) void {
+        if (b.len == 0) return;
         const i = self.header(b) orelse {
             self.fail(ERR_RETAIN_DEAD);
             return;
@@ -360,12 +366,27 @@ pub const Heap = struct {
         self.cells[i] = .{ .nat = self.cells[i].nat + 1 };
     }
 
-    /// Give a block back. A zero-length block is the comptime empty slice and
-    /// is not ours; a block past `HEAP_MAX_RECYCLE` cells is kept. The last
-    /// owner
-    /// puts the block on its free list; a block handed back once too often is
-    /// REFUSED and latched as `ERR_DOUBLE_FREE`.
+    /// Give a FLAT block back — an Array's cells, or the `Allocator` face.
+    /// Its cells are values, not owned fields, so only the block goes back.
+    /// A zero-length block is the comptime empty slice and is not ours; a
+    /// block past `HEAP_MAX_RECYCLE` cells is kept. The last owner puts the
+    /// block on its free list; a block handed back once too often is REFUSED
+    /// and latched as `ERR_DOUBLE_FREE`.
     pub fn release(self: *Heap, b: []const Term) void {
+        self.release_block(b, false);
+    }
+
+    /// Give a constructor's field block back. Its fields are its OWN —
+    /// `zig_ctrn` copies a `Term` into the block and the block takes that
+    /// owner — so the LAST release takes them with it (MB-05: a field the
+    /// emitter never names would otherwise be dropped without a release). A
+    /// field a live local still names was RETAINED when it was lifted out
+    /// (`zig_match`), so its count survives this and the local stays whole.
+    pub fn release_owned(self: *Heap, b: []const Term) void {
+        self.release_block(b, true);
+    }
+
+    fn release_block(self: *Heap, b: []const Term, owned: bool) void {
         if (b.len == 0) return;
         const i = self.header(b) orelse {
             self.fail(ERR_DOUBLE_FREE);
@@ -380,11 +401,22 @@ pub const Heap = struct {
             self.cells[i] = .{ .nat = count - 1 };
             return;
         }
+        if (owned) for (b) |c| self.release_term(c);
         if (self.live > 0) self.live -= 1;
         self.mark(i, false);
         if (b.len + 1 > HEAP_MAX_RECYCLE) return;
         self.cells[i] = .{ .nat = @intCast(self.free[b.len + 1]) };
         self.free[b.len + 1] = i;
+    }
+
+    /// Release whatever a `Term` owns. A constructor's block takes its fields
+    /// with it; an Array is one flat slice, so only its block goes back.
+    pub fn release_term(self: *Heap, t: Term) void {
+        switch (t) {
+            .ctr => |c| self.release_owned(c.flds),
+            .arr => |b| self.release(b),
+            else => {},
+        }
     }
 
     /// A block whose bytes outlive the expression that asked for it: it grows
@@ -505,15 +537,13 @@ pub fn zig_entry(comptime body: fn () Term) Term {
     return body();
 }
 
-/// Free a constructor's field block. The emitted code calls this the moment a
-/// match has copied the fields out into locals: a Bend value is linear, so a
-/// scrutinee is spent once it has been taken apart.
+/// Free a value's block, and everything that block owns. The emitted code
+/// calls this the moment a match has copied the fields out into locals: a Bend
+/// value is linear, so a scrutinee is spent once it has been taken apart. A
+/// field the arm never named goes with it (MB-05); a field it did name was
+/// retained at the lift, so it outlives the block.
 pub fn heap_release(t: Term) void {
-    switch (t) {
-        .ctr => |c| arena().release(c.flds),
-        .arr => |b| arena().release(b),
-        else => {},
-    }
+    arena().release_term(t);
 }
 
 /// One more owner of a value's block: emitted where a value is COPIED into a
@@ -1662,8 +1692,12 @@ test "a structure built and taken apart leaks nothing" {
     try testing.expectEqual(@as(u32, 7), b.ctr.flds[0].ctr.tag);
     try testing.expectEqual(@as(u32, 3), b.ctr.flds[0].ctr.flds[2].u32);
 
-    // a match copies the fields out and spends the scrutinee
+    // a match copies the fields out and spends the scrutinee: the field is
+    // RETAINED at the lift, so the block's release (which takes its fields
+    // with it) leaves the lifted value whole
+    heap_retain(a);
     heap_release(b);
+    try testing.expectEqual(@as(u32, 7), a.ctr.tag);
     heap_release(a);
     try testing.expectEqual(start, arena().live);
 
@@ -1769,6 +1803,52 @@ test "a double release is refused, named, and does not corrupt the free list" {
     arena().reset();
 }
 
+test "a field an arm never names is freed with the block (MB-05)" {
+    arena().reset();
+    const start = arena().live;
+    // `P{q, b}` where the arm names only `b`: `q` is dropped, and before this
+    // fix it was dropped WITHOUT a release — one block lost per match. The
+    // block's own release now takes it.
+    const q = zig_ctrn(1, &.{ .{ .u32 = 7 }, .{ .u32 = 8 } });
+    const p = zig_ctrn(2, &.{ q, .{ .u32 = 9 } });
+    try testing.expectEqual(@as(usize, 2), arena().live);
+    const b = p.ctr.flds[1];
+    heap_release(p);
+    try testing.expectEqual(@as(usize, 0), arena().live);
+    try testing.expectEqual(@as(u32, 9), b.u32);
+    // and the cells came back: the next block of that size is free-listed
+    try testing.expect(arena().free[3] != NONE);
+    try testing.expectEqual(start, arena().live);
+    arena().reset();
+}
+
+test "a `+`-duplicated constructor is retained once per owner (MB-04/MB-05)" {
+    arena().reset();
+    const start = arena().live;
+    // the probe: `+p = mk(1)` used twice. One block, two owners, so the
+    // emitter retains once. Both owners spend their own count; the block is
+    // live until the last one and gone after it — never a double release.
+    const p = zig_ctrn(51, &.{ .{ .u32 = 1 }, .{ .u32 = 2 } });
+    try testing.expectEqual(@as(usize, 1), arena().live);
+    heap_retain(p); // the second owner the `+` binder needs
+    try testing.expectEqual(@as(u64, 2), arena().cells[0].nat);
+    // owner 1: a match lifts both fields and spends the block
+    heap_retain(p.ctr.flds[0]);
+    heap_retain(p.ctr.flds[1]);
+    heap_release(p);
+    try testing.expectEqual(@as(usize, 1), arena().live);
+    try testing.expectEqual(@as(u32, 2), p.ctr.flds[1].u32);
+    // owner 2: the same match again, on the same block
+    heap_release(p);
+    try testing.expectEqual(start, arena().live);
+    try testing.expect(!arena().exhausted);
+    // one release too many is still a NAMED failure, not a silent re-use
+    heap_release(p);
+    try testing.expect(arena().exhausted);
+    try testing.expectEqualStrings(ERR_DOUBLE_FREE, arena().why.?);
+    arena().reset();
+}
+
 test "a tree built and taken apart returns live to its start" {
     arena().reset();
     const start = arena().live;
@@ -1778,10 +1858,12 @@ test "a tree built and taken apart returns live to its start" {
     const root = zig_ctrn(2, &.{ l, r });
     try testing.expectEqual(@as(usize, 3), arena().live);
     try testing.expectEqual(@as(usize, 3), arena().peak);
-    // take it apart exactly as the emitter does: bind the fields, release the
-    // parent, then release each field in turn
+    // take it apart exactly as the emitter does: lift each field (which
+    // retains it), release the parent, then release each field in turn
     const fl = root.ctr.flds[0];
     const fr = root.ctr.flds[1];
+    heap_retain(fl);
+    heap_retain(fr);
     heap_release(root);
     try testing.expectEqual(@as(usize, 2), arena().live);
     try testing.expectEqual(@as(u32, 1), fl.ctr.flds[0].u32);

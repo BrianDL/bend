@@ -3523,6 +3523,7 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
         const v = live[j] ? zig_expr(sc, x.v[j]) : null;
         if (v !== null) {
           decls.push(`const ${ns[j]} = ${zig_nest(v, 4)};`);
+          decls.push(...zig_dup(ns[j], rest_use([o.b], p)));
         }
         FL.names.set(p.i, live[j] ? ns[j] : "Term{ .unit = {} }");
       });
@@ -3602,6 +3603,43 @@ type ZigLoop = {
 
 let ZIG_UID = 0;
 
+// uses_of counts how many times a bound name is used as a VALUE in the Zig an
+// arm emitted — a use that spends the one owner the binding holds. A mention
+// that is a FIELD READ of the same value (`x.ctr.tag`, `x.ctr.flds[2]`,
+// `x.nat`) is not a second use: a match names its scrutinee several times and
+// spends it once. `heap_release(x)` IS a use (it spends the local's owner);
+// `heap_retain(x)` is not (it adds one). This is the count `zig_dup` needs, and
+// it is taken from the emitted text because a def body that opens with a match
+// has no `Var` probe for its parameters — the emitter passes them positionally.
+function uses_of(name: string, text: string): number {
+  const re = new RegExp(`\\b${name}\\b(?!\\s*\\.)`, "g");
+  let n = 0;
+  for (const m of text.matchAll(re)) {
+    const before = text.slice(Math.max(0, m.index - 16), m.index);
+    if (/heap_retain\(\s*$/.test(before)) {
+      continue;
+    }
+    n += 1;
+  }
+  return n;
+}
+
+// zig_dup gives a value as many owners as it has USES. A Bend value has one
+// owner when it is produced — `zig_ctrn` copies the fields into a heap block
+// and that block takes the one — and every use of a name that CONSUMES it (a
+// match, a call, a copy into a field block) spends one. A `+` (Many) binder is
+// the same value under two names, so the second name needs a second owner:
+// that is the `heap_retain` MB-04/MB-05 were missing. `n` is the use count; the
+// binding itself already holds one owner, so `n - 1` retains are enough, and
+// `n = 0` means nothing will ever consume it, so the one owner is handed back
+// (MB-05's `_ = f;`, which dropped a block without a release).
+function zig_dup(name: string, n: number): string[] {
+  if (n === 0) {
+    return [`heap_release(${name});`];
+  }
+  return [...Array(n - 1).keys()].map(() => `heap_retain(${name});`);
+}
+
 // zig_open binds a let's values to Zig constants, as js_open does, and hands
 // back the let's body. It is the tail-position form; zig_expr has the block
 // form for a let inside an expression.
@@ -3614,6 +3652,7 @@ function zig_open(sc: Scope, x: Of<"Let">, out: string[]): HTerm {
     }
     const n = name_local(sc, o.ps[j].k);
     out.push(`const ${n} = ${zig_nest(zig_expr(sc, x.v[j]), 4)};`);
+    out.push(...zig_dup(n, rest_use([o.b], o.ps[j])));
     FL.names.set(o.ps[j].i, n);
   });
   return o.b;
@@ -3642,9 +3681,22 @@ function zig_func(sc: Scope, tm: HTerm, ty0: HTerm | null, args: string[],
     const o = term_open(x);
     const k = e !== "" && FL.locals.has(e) ? e : name_local(sc, x.k);
     FL.names.set(o.ps[0].i, k);
-    if (e !== "" && k !== e && rest_use([o.b], o.ps[0]) > 0) {
+    // A slot bound here holds the caller's one owner, and every use of it
+    // spends one: `uses - 1` retains make the count right, and `uses = 0`
+    // hands the owner back instead of dropping it (MB-05). The count comes
+    // from the TERM, so two arms of one match — only one of which runs — are
+    // one use, not two; a text count would retain for both and leak the
+    // surplus, which is what turned `queens` red.
+    const uses = rest_use([o.b], o.ps[0]);
+    if (e !== "" && k !== e) {
+      // The arm's own name for its first slot: `const k = e;` ALIASES the
+      // value, it does not copy it, so the alias itself is `e`'s one owner.
+      if (uses === 0) {
+        return zig_func(sc, o.b, all.B(o.ps[0]), rest, lc, out);
+      }
       out.push(`const ${k} = ${e};`);
     }
+    out.push(...zig_dup(k, uses));
     return zig_func(sc, o.b, all.B(o.ps[0]), rest, lc, out);
   }
   if (x.$ === "Let" || args.length > 0) {
@@ -3689,16 +3741,39 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
   // the scrutinee's field block. A Bend value is linear, so a constructor is
   // spent once its fields have been copied out — that is the whole reason the
   // heap reuses cells instead of growing without bound.
-  const arm = (h: HTerm, fs: string[], pre: string[] = []): string => {
+  //
+  // A field the arm NAMES is LIFTED: `const f = s.ctr.flds[j]` takes the field
+  // out of the block and `heap_retain(f)` gives the local the owner that the
+  // block's release is about to take back, so the local stays whole. A field
+  // the arm never names is not lifted at all — the block's release frees it,
+  // which is MB-05's `_ = f;` with the release that discard was missing. The
+  // arm consumes its first slot AT MOST ONCE (an alias, a nested match, a tail
+  // call), so one lift and one retain is the exact count.
+  const arm = (h: HTerm, fs: string[],
+    pre: (body: string) => string[] = () => []): string => {
     const lines: string[] = [];
     const fx = { ...sc, fresh: new Map() };
     zig_func(fx, h, null, [...fs, ...rest], lc, lines);
     const body = lines.join("\n");
-    // A bound field the arm does not mention is still a `const`, and Zig
-    // refuses an unused one: discard exactly those, as `zig_def` does.
-    const disc = fs.filter((f) => !new RegExp(`\\b${f}\\b`).test(body))
-      .map((f) => `_ = ${f};`);
-    return [...pre, ...disc, body].join("\n");
+    return [...pre(body), body].join("\n");
+  };
+  const lift = (h: HTerm, body: string, s: string, fs: string[]): string[] => {
+    const out: string[] = [];
+    const top = term_strip(h);
+    const o = top.$ === "Lam" ? term_open(top) : null;
+    fs.forEach((f, j) => {
+      if (!new RegExp(`\\b${f}\\b`).test(body)) {
+        return;
+      }
+      // The count is the arm's own use of the field it was handed, taken from
+      // the TERM: two arms of a nested match are one use, not two.
+      const u = o !== null && o.ps[j] !== undefined
+        ? Math.max(1, rest_use([o.b], o.ps[j])) : 1;
+      out.push(`const ${f} = ${s}.ctr.flds[${j}];`,
+        ...Array(u).fill(`heap_retain(${f});`));
+    });
+    out.push(`heap_release(${s});`);
+    return out;
   };
   if (rows !== null) {
     if (adt.k !== "Nat" && adt.k !== "U32" && adt.k !== "F32") {
@@ -3711,7 +3786,8 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
         : bits > 0 ? `(${word} & ${2 ** bits - 1}) == ${val}` : null;
       const fs = adt.k === "Nat"
         ? [`Term{ .nat = ${word} - ${val} }`].slice(0, flds) : [];
-      return [cond, arm(h, fs)] as [string | null, string];
+      return [cond, arm(h, fs, () => fs.map((f) => `_ = ${f};`))]
+        as [string | null, string];
     });
     const last = chain.pop()!;
     if (last[0] !== null) {
@@ -3730,15 +3806,11 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
   const arms = mat_ctrs(x, adt);
   const prongs = arms.map(([k, h]) => {
     if (k === "" || k === "_") {
-      return `    else => {\n${zig_lines(arm(h, [], [`heap_release(${s});`]), 8)}\n    },`;
+      return `    else => {\n${zig_lines(arm(h, [], () => [`heap_release(${s});`]), 8)}\n    },`;
     }
     const n = ctr_live(FL.book.ctrs[k]).length;
     const fs = [...Array(n).keys()].map((j) => `${s}_f${j}`);
-    const pre = [
-      ...fs.map((f, j) => `const ${f} = ${s}.ctr.flds[${j}];`),
-      `heap_release(${s});`,
-    ];
-    return `    ${zig_tag(k)} => {\n${zig_lines(arm(h, fs, pre), 8)}\n    },`;
+    return `    ${zig_tag(k)} => {\n${zig_lines(arm(h, fs, (body) => lift(h, body, s, fs)), 8)}\n    },`;
   });
   if (arms.every(([k]) => k !== "" && k !== "_")) {
     prongs.push("    else => unreachable,");
@@ -3796,11 +3868,8 @@ function zig_def(k: Name, def: Bend.Def): string {
     const params = live.map(([, x]) => name_local(sc, x));
     const body: string[] = [];
     zig_func(sc, h!, def.T, params, null, body);
-    const text = body.join("\n");
-    const disc = params.filter((p) => !seen(p, text)).map((p) => `_ = ${p};`);
     const sig = params.map((p) => `${p}: Term`).join(", ");
-    return zig_region(fn, sig, params,
-      zig_lines([...disc, text].join("\n"), 4));
+    return zig_region(fn, sig, params, zig_lines(body.join("\n"), 4));
   }
   const pc = loop.length > 1;
   const arity = Math.max(...loop.map((d) => fun_of(d).live.length));
@@ -3812,12 +3881,27 @@ function zig_def(k: Name, def: Bend.Def): string {
     const fx = { ...sc, fresh: new Map() };
     const { live: dl, h: dh } = fun_of(d);
     const ps = dl.map(([, x]) => name_local(fx, x));
-    const lines = ps.map((p, j) => `const ${p} = ${vars[j]};`);
-    zig_func(fx, dh!, tld_of(d).T, ps, lc, lines);
-    const text = lines.join("\n");
-    const disc = ps.filter((p) => !seen(p, text.slice(text.indexOf("\n") + 1)))
-      .map((p) => `_ = ${p};`);
-    return [...disc, text].join("\n");
+    const decls = ps.map((p, j) => `const ${p} = ${vars[j]};`);
+    // Per-arm, because ownership of a slot depends on whether THIS arm
+    // overwrites it. `zig_func` records the slots the arm's tail call assigns.
+    const alc: ZigLoop = { ...lc, assigned: new Set() };
+    const body: string[] = [];
+    zig_func(fx, dh!, tld_of(d).T, ps, alc, body);
+    for (const j of alc.assigned) lc.assigned.add(j);
+    // A slot this arm DOES assign hands the slot's owner to the arm's copy:
+    // the store overwrites the slot and the copy spends that owner, so only
+    // extra uses need a retain (MB-04). A slot it does NOT assign keeps its
+    // owner across the jump, so the copy is a real duplication and needs one
+    // owner per use — otherwise the next iteration copies a spent value.
+    // A slot this arm DOES assign hands its owner to the copy: the store
+    // overwrites the slot and the copy spends that owner, so `zig_func`'s
+    // `uses - 1` is the whole story. A slot it does NOT assign keeps its owner
+    // across the jump, so the copy is a real duplication and needs one owner
+    // per use — otherwise the next iteration copies a spent value (MB-04).
+    const text = body.join("\n");
+    const pre = ps.flatMap((p, j) => alc.assigned.has(j)
+      ? [] : Array(uses_of(p, text)).fill(`heap_retain(${p});`));
+    return [...decls, ...pre, ...body].join("\n");
   });
   const decls = vars.map((v, j) => lc.assigned.has(j)
     ? `var ${v} = ${params[j]};` : `const ${v} = ${params[j]};`);
