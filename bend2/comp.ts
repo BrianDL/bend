@@ -3856,7 +3856,7 @@ export function zig_lib(book: Bend.Book): string {
   PROBES.length = 1;
   return `${runtime}\n${ZIG_EFF_PRELUDE}\n// Program\n// =======\n\n${defs.join("\n\n")}\n\n${clos}${clos === "" ? "" : "\n\n"}`
     + `fn bend_entry() callconv(.c) u32 {\n`
-    + `    const v = ${main}();\n`
+    + `    const v = zig_entry(${main});\n`
     + `    return switch (v) {\n`
     + `        .u32 => |n| n,\n`
     + `        .nat => |n| @as(u32, @truncate(n)),\n`
