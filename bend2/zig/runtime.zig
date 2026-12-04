@@ -203,10 +203,31 @@ pub fn run_clo(f: Term, x: Term) Step {
 /// The fail-stop text of an exhausted heap.
 pub const ERR_HEAP: []const u8 = "bend: the runtime heap is exhausted";
 
+/// A block handed back twice. This is the failure MB-02 was: the region
+/// rollback freed a block a live `Term` still pointed at, and the next release
+/// pushed it a second time, so `free[n]` became a self-loop and two
+/// constructors got the same cells. It is a NAMED fail-stop, never silent
+/// corruption and never a panic.
+pub const ERR_DOUBLE_FREE: []const u8 = "bend: a heap block released twice";
+
+/// A retain of a block that is not live (never allocated, or already back on a
+/// free list). A count cannot be bumped for a block nobody owns.
+pub const ERR_RETAIN_DEAD: []const u8 = "bend: a heap block retained after it was released";
+
 /// The most fields a block may hold and still be recycled. A longer block is
 /// still allocated, and simply kept to the end of the program: a constructor
 /// with more than this many fields is a record, not a search node.
 pub const HEAP_MAX_FIELDS: usize = 32;
+
+/// Cells in a block of `n` fields: the fields plus one HEADER cell that holds
+/// the block's reference count. `Term.ctr.flds` is the slice AFTER the header,
+/// so the count never moves when a field is read.
+pub const HEAP_MAX_CELLS: usize = HEAP_MAX_FIELDS + 1;
+
+/// The longest block (in cells) that is recycled. An Array's block is exactly
+/// `2^d` fields, so this covers every array up to 2^12 elements; a longer one
+/// is still allocated and released, and simply kept to the end of the entry.
+pub const HEAP_MAX_RECYCLE: usize = 4096;
 
 /// The cells a program's heap holds. `Term` is 24 bytes, so this is 1.5 MiB of
 /// static, zero-filled memory — no `page_allocator`, no `mmap`, no host, which
@@ -219,12 +240,22 @@ pub const HEAP_CELLS: usize = 1 << 16;
 
 const NONE: usize = std.math.maxInt(usize);
 
-/// A fixed heap of `Term` cells with one free list per block length.
+/// A fixed heap of `Term` cells with one free list per block length, and a
+/// reference count in each block's header cell.
 ///
-/// Allocate: pop the free list for that exact length, else bump the frontier.
-/// Release: push back on the same list. A block is never split and never
-/// coalesced, so a block of `n` fields is interchangeable with any other of
-/// `n` — which is all the emitter needs, because field counts are static.
+/// Allocate: pop the free list for that exact cell count, else bump the
+/// frontier; the header cell is written with count 1 and the cell index is
+/// marked live in `owned`. Release: decrement, and at zero push the block on
+/// the free list of its cell count and clear the mark. A block is never split
+/// and never coalesced, so a block of `n` fields is interchangeable with any
+/// other of `n` — which is all the emitter needs, because field counts are
+/// static.
+///
+/// `owned` is one bit per cell, set exactly while the block that STARTS at
+/// that cell is live. It is what makes a double release a named fail-stop:
+/// `release` refuses a block whose bit is already clear, and `retain` refuses
+/// one that was never live. Without it a double release would push the same
+/// cell twice and `free[n]` would become a self-loop — the MB-02 corruption.
 ///
 /// `live` counts live BLOCKS, not cells, so "no leak" is one integer: build a
 /// structure, release it, and `live` is back to where it started.
@@ -233,14 +264,17 @@ pub const Heap = struct {
     /// The bump frontier: cells below it have been handed out at least once.
     top: usize = 0,
     /// Cells pinned from the END of `cells`, a second frontier that grows down.
-    /// A pinned block must outlive the Array region that allocated it (a `show`
-    /// result can be stored and read after its def returns), so
-    /// `array_release_to` — which only rewinds `top` — must not reclaim it.
-    /// `reset` alone reclaims it.
+    /// A pinned block must outlive every release around it (a `show` result
+    /// can be stored and read after its def returns), so it is above the
+    /// frontier and carries no reference-count header: `release` cannot see
+    /// it, and `reset` alone reclaims it.
     pin: usize = 0,
-    /// `free[n]` is the head of the free list of `n`-cell blocks, as a cell
-    /// index; the head cell's `.nat` is the next index.
-    free: [HEAP_MAX_FIELDS + 1]usize = @splat(NONE),
+    /// `free[n]` is the head of the free list of `n`-CELL blocks (a block of
+    /// `n - 1` fields plus its header), as a cell index; the head cell's
+    /// `.nat` is the next index.
+    free: [HEAP_MAX_RECYCLE + 1]usize = @splat(NONE),
+    /// One bit per cell: set while the block starting at that cell is live.
+    owned: [HEAP_CELLS / 8]u8 = @splat(0),
     live: usize = 0,
     peak: usize = 0,
     /// Set when an allocation could not be served. `run_loop` reads it.
@@ -257,31 +291,106 @@ pub const Heap = struct {
         if (self.why == null) self.why = why;
     }
 
+    /// `n` FIELD cells: the block is `n + 1` cells, the first of which is the
+    /// reference-count header, and the returned slice starts after it.
     pub fn alloc(self: *Heap, n: usize) RuntimeError![]Term {
         if (n == 0) return &.{};
-        if (n <= HEAP_MAX_FIELDS) {
-            const head = self.free[n];
+        const cells = n + 1;
+        if (cells <= HEAP_MAX_RECYCLE) {
+            const head = self.free[cells];
             if (head != NONE) {
-                self.free[n] = @intCast(self.cells[head].nat);
+                self.free[cells] = @intCast(self.cells[head].nat);
+                self.cells[head] = .{ .nat = 1 };
+                self.mark(head, true);
                 self.note_alloc();
-                return self.cells[head..][0..n];
+                return self.cells[head + 1 ..][0..n];
             }
         }
-        if (self.top + n > self.cells.len - self.pin) {
+        if (self.top + cells > self.cells.len - self.pin) {
             self.fail(ERR_HEAP);
             return error.OutOfMemory;
         }
-        const b = self.cells[self.top..][0..n];
-        self.top += n;
+        const head = self.top;
+        self.top += cells;
+        self.cells[head] = .{ .nat = 1 };
+        self.mark(head, true);
         self.note_alloc();
-        return b;
+        return self.cells[head + 1 ..][0..n];
     }
 
-    /// A block whose bytes outlive the region that asked for it: it grows down
-    /// from the end of `cells`, where `array_release_to` never reaches, so a
-    /// region release cannot leave a slice pointing at reclaimed memory. Only
-    /// `reset` reclaims it — a deliberate leak within one entry, which is what
-    /// a `show` buffer is.
+    /// The cell index of a block's header, or null when `b` cannot be a block
+    /// of this heap at all (an empty rodata slice, a pinned buffer, a slice of
+    /// something else).
+    fn header(self: *Heap, b: []const Term) ?usize {
+        if (b.len == 0) return null;
+        const at = @intFromPtr(b.ptr);
+        const base = @intFromPtr(self.cells.ptr);
+        if (at < base + @sizeOf(Term)) return null;
+        const end = base + self.cells.len * @sizeOf(Term);
+        if (at >= end) return null;
+        const i = (at - base) / @sizeOf(Term);
+        // the block must fit, and its header must be below the frontier: a
+        // pinned buffer has no header and is never released or retained.
+        if (i + b.len > self.cells.len) return null;
+        if (i - 1 >= self.top) return null;
+        return i - 1;
+    }
+
+    fn mark(self: *Heap, i: usize, live: bool) void {
+        const bit: u8 = @as(u8, 1) << @intCast(i % 8);
+        if (live) self.owned[i / 8] |= bit else self.owned[i / 8] &= ~bit;
+    }
+
+    fn is_marked(self: *Heap, i: usize) bool {
+        const bit: u8 = @as(u8, 1) << @intCast(i % 8);
+        return self.owned[i / 8] & bit != 0;
+    }
+
+    /// One more owner of this block. A block that is not live cannot gain an
+    /// owner: that is a named fail-stop, not a bumped count on dead cells.
+    pub fn retain(self: *Heap, b: []const Term) void {
+        const i = self.header(b) orelse {
+            self.fail(ERR_RETAIN_DEAD);
+            return;
+        };
+        if (!self.is_marked(i)) {
+            self.fail(ERR_RETAIN_DEAD);
+            return;
+        }
+        self.cells[i] = .{ .nat = self.cells[i].nat + 1 };
+    }
+
+    /// Give a block back. A zero-length block is the comptime empty slice and
+    /// is not ours; a block past `HEAP_MAX_RECYCLE` cells is kept. The last
+    /// owner
+    /// puts the block on its free list; a block handed back once too often is
+    /// REFUSED and latched as `ERR_DOUBLE_FREE`.
+    pub fn release(self: *Heap, b: []const Term) void {
+        if (b.len == 0) return;
+        const i = self.header(b) orelse {
+            self.fail(ERR_DOUBLE_FREE);
+            return;
+        };
+        if (!self.is_marked(i)) {
+            self.fail(ERR_DOUBLE_FREE);
+            return;
+        }
+        const count = self.cells[i].nat;
+        if (count > 1) {
+            self.cells[i] = .{ .nat = count - 1 };
+            return;
+        }
+        if (self.live > 0) self.live -= 1;
+        self.mark(i, false);
+        if (b.len + 1 > HEAP_MAX_RECYCLE) return;
+        self.cells[i] = .{ .nat = @intCast(self.free[b.len + 1]) };
+        self.free[b.len + 1] = i;
+    }
+
+    /// A block whose bytes outlive the expression that asked for it: it grows
+    /// down from the end of `cells`, above the frontier, so no `release` can
+    /// leave a slice pointing at reclaimed memory. Only `reset` reclaims it —
+    /// a deliberate leak within one entry, which is what a `show` buffer is.
     pub fn alloc_pinned(self: *Heap, n: usize) RuntimeError![]Term {
         if (n == 0) return &.{};
         if (self.top + self.pin + n > self.cells.len) {
@@ -294,26 +403,13 @@ pub const Heap = struct {
         return b;
     }
 
-    /// Give a block back. A zero-length block is the comptime empty slice and
-    /// is not ours; a block past `HEAP_MAX_FIELDS` is kept.
-    pub fn release(self: *Heap, b: []const Term) void {
-        if (b.len == 0) return;
-        if (self.live > 0) self.live -= 1;
-        if (b.len > HEAP_MAX_FIELDS) return;
-        const at = @intFromPtr(b.ptr);
-        const base = @intFromPtr(self.cells.ptr);
-        if (at < base or at >= base + self.cells.len * @sizeOf(Term)) return;
-        const i = (at - base) / @sizeOf(Term);
-        self.cells[i] = .{ .nat = @intCast(self.free[b.len]) };
-        self.free[b.len] = i;
-    }
-
     /// Forget every live block. The emitted program calls this once per entry,
     /// so a second run in the same module starts from an empty heap.
     pub fn reset(self: *Heap) void {
         self.top = 0;
         self.pin = 0;
         self.free = @splat(NONE);
+        self.owned = @splat(0);
         self.live = 0;
         self.peak = 0;
         self.exhausted = false;
@@ -415,6 +511,20 @@ pub fn zig_entry(comptime body: fn () Term) Term {
 pub fn heap_release(t: Term) void {
     switch (t) {
         .ctr => |c| arena().release(c.flds),
+        .arr => |b| arena().release(b),
+        else => {},
+    }
+}
+
+/// One more owner of a value's block: emitted where a value is COPIED into a
+/// place that outlives the expression that produced it. The emitter is
+/// deliberately conservative — a retain that is not needed costs a leak the
+/// entry reset reclaims, while a missing one costs a use-after-free, and only
+/// the first is recoverable.
+pub fn heap_retain(t: Term) void {
+    switch (t) {
+        .ctr => |c| arena().retain(c.flds),
+        .arr => |b| arena().retain(b),
         else => {},
     }
 }
@@ -886,49 +996,6 @@ pub fn array_index(i: usize, len: usize) usize {
     return i & (len -% 1);
 }
 
-/// A region: the heap as it was when the frame started. An Array is a slice,
-/// so its block is owned by the frame that made it; when the frame's result
-/// holds no Array, every block allocated since the mark is dead.
-pub const ArrayMark = struct {
-    top: usize,
-    live: usize,
-    free: [HEAP_MAX_FIELDS + 1]usize,
-};
-
-/// Snapshot the heap. Cheap: one frontier, one live count, 33 free heads.
-pub fn array_mark() ArrayMark {
-    const h = arena();
-    return .{ .top = h.top, .live = h.live, .free = h.free };
-}
-
-/// Free everything allocated since `m`. A block never splits or coalesces, so
-/// restoring the frontier and the free heads is exact: the region's cells go
-/// back to being unowned, and the pre-region free lists come back unchanged.
-/// A pre-region block released inside the region stays lost (conservative,
-/// never unsound) — the heap is reset per entry, so it is bounded.
-pub fn array_release_to(m: ArrayMark) void {
-    const h = arena();
-    if (h.top < m.top) return;
-    h.top = m.top;
-    h.free = m.free;
-    if (h.live > m.live) h.live = m.live;
-}
-
-/// Does this value reach an Array? A frame may only release its region when
-/// the answer is no: an Array that escapes is still pointing into it.
-pub fn term_has_arr(t: Term) bool {
-    return switch (t) {
-        .arr => true,
-        .ctr => |c| blk: {
-            for (c.flds) |f| {
-                if (term_has_arr(f)) break :blk true;
-            }
-            break :blk false;
-        },
-        else => false,
-    };
-}
-
 // Array primitives
 // ----------------
 // Each takes and returns a `Term`, so an intrinsic template is one call: a
@@ -1053,10 +1120,10 @@ pub fn zig_str(s: []const u8) Term {
 /// One `show`'s storage, from the heap and never released (MB-09). A
 /// `Term.str` can be stored and read after the expression that produced it, so
 /// the bytes have to live to the end of the entry — and they have to survive a
-/// *region release*, because a def returning a `String` releases its Array
-/// region on the way out and that would reclaim a plain heap block.
-/// `alloc_pinned` grows the block down from the end of the cell array, where
-/// `array_release_to` never reaches; `zig_entry`'s reset is what reclaims it.
+/// *heap release*, because a def returning a `String` may release a block
+/// beside it. `alloc_pinned` grows the block down from the end of the cell
+/// array, above the frontier, where `release` cannot reach; `zig_entry`'s
+/// reset is what reclaims it.
 /// Two shows in one expression therefore get two buffers: the file-scope `var`s
 /// this replaces gave both the same array, so the second overwrote the first.
 fn show_buf(bytes: usize) []u8 {
@@ -1335,14 +1402,14 @@ test "two shows in one expression each get their own buffer" {
     arena().reset();
 }
 
-// ... and the storage outlives the Array region of the def that made it: a def
-// returning a `String` releases its region on the way out, which rewinds `top`
-// and would reclaim a plain heap block.
-test "a show buffer survives the region release of the def that made it" {
+// ... and the storage is pinned: releasing a constructor block beside it does
+// not touch it, because a pinned buffer is above the frontier and has no
+// reference-count header at all.
+test "a show buffer survives a heap release beside it" {
     arena().reset();
-    const m = array_mark();
+    const a = zig_ctrn(7, &.{ .{ .u32 = 1 }, .{ .u32 = 2 } });
     const s = u32_show(zig_u32_buf_get(), 424242);
-    array_release_to(m);
+    heap_release(a);
     try testing.expectEqualStrings("424242", s);
     arena().reset();
 }
@@ -1443,23 +1510,21 @@ test "array_node_len wants halves of equal length" {
     try testing.expectError(error.ArrayNodeLenMismatch, array_node_len(0, 1));
 }
 
-test "an array region built and released returns live to its start" {
+test "a released array block returns to its free list (MB-02 shape B)" {
     arena().reset();
     const start = arena().live;
     var k: usize = 0;
-    // 40,000 regions, each building a 64-cell array, reading it and handing
-    // the block back: the frontier never grows, so `live` cannot drift.
+    // 40,000 arrays, each built, read and released: the frontier never grows,
+    // because a released block of a known length comes back from `free`.
     while (k < 40_000) : (k += 1) {
-        const m = array_mark();
         const a = array_new(.{ .nat = 6 }, .{ .u32 = 7 }, .{ .u32 = 0 });
         try testing.expect(a == .arr);
         try testing.expectEqual(@as(usize, 64), a.arr.len);
         try testing.expectEqual(@as(u32, 7), array_read(a, .{ .u32 = 63 }).u32);
-        try testing.expect(!term_has_arr(.{ .u32 = 0 }));
-        array_release_to(m);
+        heap_release(a);
     }
     try testing.expectEqual(start, arena().live);
-    try testing.expectEqual(@as(usize, 0), arena().top);
+    try testing.expectEqual(@as(usize, 65), arena().top);
     arena().reset();
 }
 
@@ -1467,11 +1532,12 @@ test "array allocation past the heap is a Step.fail, not a panic" {
     arena().reset();
     // One array of 2^16 cells fills the heap exactly; the next one cannot be
     // served, so the heap latches and `run_loop` reports a fail-stop.
-    const big = array_new(.{ .nat = 16 }, .{ .u32 = 0 }, .{ .u32 = 0 });
+    const big = array_new(.{ .nat = 15 }, .{ .u32 = 0 }, .{ .u32 = 0 });
     try testing.expect(big == .arr);
-    try testing.expectEqual(HEAP_CELLS, big.arr.len);
+    try testing.expectEqual(@as(usize, 1) << 15, big.arr.len);
     try testing.expect(!arena().exhausted);
-    const over = array_new(.{ .nat = 1 }, .{ .u32 = 0 }, .{ .u32 = 0 });
+    // the header cell makes the next 2^15 block one cell too many
+    const over = array_new(.{ .nat = 15 }, .{ .u32 = 0 }, .{ .u32 = 0 });
     try testing.expect(over == .unit);
     try testing.expect(arena().exhausted);
     const out = run_loop(run_tail(hog_clo, .{ .unit = {} }));
@@ -1606,6 +1672,109 @@ test "a structure built and taken apart leaks nothing" {
     arena().reset();
 }
 
+// MB-02 shape B: the reference count. Every one of these four is a property of
+// the mechanism that replaced `array_mark`/`array_release_to`, so they are
+// written against the same primitives the emitted code calls.
+
+test "retain and release pair, and the block survives until the last release" {
+    arena().reset();
+    const start = arena().live;
+    const a = zig_ctrn(7, &.{ .{ .u32 = 1 }, .{ .u32 = 2 } });
+    try testing.expectEqual(@as(usize, 1), arena().live);
+    // two more owners of the same block: a copy into a closure env, a copy
+    // into a field block. The count is 3 and the cells must not move.
+    heap_retain(a);
+    heap_retain(a);
+    try testing.expectEqual(@as(u64, 3), arena().cells[0].nat);
+    // two releases leave it live and READABLE: nothing was pushed back
+    heap_release(a);
+    heap_release(a);
+    try testing.expectEqual(@as(usize, 1), arena().live);
+    try testing.expectEqual(@as(u32, 2), a.ctr.flds[1].u32);
+    try testing.expectEqual(@as(u32, 7), a.ctr.tag);
+    // the last one takes it to zero
+    heap_release(a);
+    try testing.expectEqual(start, arena().live);
+    arena().reset();
+}
+
+test "a block returned to its free list at zero, and handed out again" {
+    arena().reset();
+    const start = arena().live;
+    const a = zig_ctrn(7, &.{ .{ .u32 = 1 }, .{ .u32 = 2 }, .{ .u32 = 3 } });
+    const top = arena().top;
+    try testing.expectEqual(@as(usize, 4), top); // 3 fields + the header
+    heap_release(a);
+    try testing.expectEqual(start, arena().live);
+    // at zero the block is on `free[4]`, not merely forgotten: the next
+    // three-field constructor comes from the free list, not the frontier
+    try testing.expectEqual(@as(usize, 0), arena().free[4]);
+    const b = zig_ctrn(9, &.{ .{ .u32 = 4 }, .{ .u32 = 5 }, .{ .u32 = 6 } });
+    try testing.expectEqual(top, arena().top);
+    try testing.expectEqual(@as(usize, NONE), arena().free[4]);
+    try testing.expectEqual(@as(u32, 9), b.ctr.tag);
+    try testing.expectEqual(@as(u32, 6), b.ctr.flds[2].u32);
+    heap_release(b);
+    try testing.expectEqual(start, arena().live);
+    arena().reset();
+}
+
+test "a double release is refused, named, and does not corrupt the free list" {
+    arena().reset();
+    const a = zig_ctrn(7, &.{ .{ .u32 = 1 }, .{ .u32 = 2 } });
+    heap_release(a);
+    try testing.expect(!arena().exhausted);
+    // the second release is the MB-02 failure: it must not push the same cell
+    // twice, because that makes `free[n]` a self-loop and hands one block to
+    // two constructors.
+    heap_release(a);
+    try testing.expect(arena().exhausted);
+    try testing.expectEqualStrings(ERR_DOUBLE_FREE, arena().why.?);
+    // the free list still has exactly one block on it, and it is not a loop
+    try testing.expectEqual(@as(usize, 0), arena().free[3]);
+    try testing.expectEqual(@as(usize, NONE), @as(usize, @intCast(arena().cells[0].nat)));
+    // ... and it is still handed out once, correctly
+    const b = zig_ctrn(8, &.{ .{ .u32 = 9 }, .{ .u32 = 10 } });
+    try testing.expectEqual(@as(u32, 8), b.ctr.tag);
+    try testing.expectEqual(@as(u32, 10), b.ctr.flds[1].u32);
+    // a retain of a block that is gone is refused too, never a bumped count
+    arena().reset();
+    arena().exhausted = false;
+    arena().why = null;
+    const c = zig_ctrn(7, &.{.{ .u32 = 1 }});
+    heap_release(c);
+    heap_retain(c);
+    try testing.expect(arena().exhausted);
+    try testing.expectEqualStrings(ERR_RETAIN_DEAD, arena().why.?);
+    arena().reset();
+}
+
+test "a tree built and taken apart returns live to its start" {
+    arena().reset();
+    const start = arena().live;
+    // a two-level tree: three field blocks, the leaves owned by the root
+    const l = zig_ctrn(1, &.{ .{ .u32 = 1 }, .{ .u32 = 2 } });
+    const r = zig_ctrn(1, &.{ .{ .u32 = 3 }, .{ .u32 = 4 } });
+    const root = zig_ctrn(2, &.{ l, r });
+    try testing.expectEqual(@as(usize, 3), arena().live);
+    try testing.expectEqual(@as(usize, 3), arena().peak);
+    // take it apart exactly as the emitter does: bind the fields, release the
+    // parent, then release each field in turn
+    const fl = root.ctr.flds[0];
+    const fr = root.ctr.flds[1];
+    heap_release(root);
+    try testing.expectEqual(@as(usize, 2), arena().live);
+    try testing.expectEqual(@as(u32, 1), fl.ctr.flds[0].u32);
+    try testing.expectEqual(@as(u32, 4), fr.ctr.flds[1].u32);
+    heap_release(fl);
+    heap_release(fr);
+    try testing.expectEqual(start, arena().live);
+    try testing.expect(!arena().exhausted);
+    // the frontier never moved after the first build, so the cells came back
+    try testing.expectEqual(@as(usize, 9), arena().top);
+    arena().reset();
+}
+
 /// The two shapes a synthesised closure function has: one that reads its
 /// environment, and one that captured nothing and ignores it.
 fn env_read(env: *anyopaque, _: Term) anyerror!Step {
@@ -1665,7 +1834,7 @@ test "an entry resets the frontier on the way in and on the way out" {
     arena().reset();
     _ = zig_ctrn(9, &.{ .{ .u32 = 1 }, .{ .u32 = 2 } });
     try testing.expectEqual(@as(usize, 1), arena().live);
-    try testing.expectEqual(@as(usize, 2), arena().top);
+    try testing.expectEqual(@as(usize, 3), arena().top);
 
     const v = zig_entry(Body.run);
     try testing.expectEqual(@as(u32, 42), v.u32);

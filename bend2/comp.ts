@@ -3740,18 +3740,24 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
   out.push(`switch (${s}.ctr.tag) {\n${prongs.join("\n")}\n}`);
 }
 
-// zig_region wraps a def in the Array region that owns its blocks. A `Term`
-// holds `Ctr`/`Clo` inline, so the only thing that needs an owner is a slice —
-// an Array's block. Mark on entry; on the way out, release the region unless
-// the escaping value still reaches an Array, because that one is still in use.
+// zig_region wraps a def in the `__body`/outer pair. It used to open an Array
+// REGION here (`array_mark` on entry, `array_release_to` on the way out unless
+// the result reached an Array). That predicate asked the wrong question — a
+// constructor's `Ctr.flds` block is a slice too — so a def returning a
+// constructor rolled `top` back under its own result and the next `zig_ctrn`
+// handed the same cells out twice. MB-02 shape B replaced it: each field block
+// carries a reference count (`Heap.alloc` / `retain` / `release`), the last
+// release puts the block on its free list, and a block handed back twice is a
+// named fail-stop. There is no region, no `array_mark` and no bulk rollback
+// left, so there is exactly one ownership mechanism.
+//
+// The pair is kept because the trace of a def names `bend_x__body`, which is
+// what `-O Debug` prints when a value read inside it is wrong.
 function zig_region(fn: string, sig: string, params: string[],
   body: string): string {
   return `fn ${fn}__body(${sig}) Term {\n${body}\n}\n\n`
     + `pub fn ${fn}(${sig}) Term {\n`
-    + `    const zig_mark = array_mark();\n`
-    + `    const zig_out = ${fn}__body(${params.join(", ")});\n`
-    + `    if (!term_has_arr(zig_out)) array_release_to(zig_mark);\n`
-    + `    return zig_out;\n}`;
+    + `    return ${fn}__body(${params.join(", ")});\n}`;
 }
 
 // zig_def prints one pub fn per def, Term in and Term out. A def in a tail
