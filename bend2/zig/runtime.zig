@@ -108,6 +108,11 @@ pub const Term = union(enum) {
     str: []const u8,
     ctr: Ctr,
     clo: Clo,
+    /// A `Bend` `Array`: a contiguous slice of `Term`, owned by the heap. The
+    /// tree (`ALeaf`/`ANode`) is not the lowering — the flat slice is, and
+    /// `array_index` keeps the tree's `i & (len-1)` rule. Only the slice is
+    /// owned, so a `Term` copied out of it needs no copy of its own.
+    arr: []Term,
     unit: void,
 };
 
@@ -150,7 +155,9 @@ pub fn run_loop(first: Step) Step {
             .value, .fail => return step,
             .tail => |t| {
                 step = t.f.f(t.f.env, t.x) catch |e| return .{ .fail = err_text(e) };
-                if (arena().exhausted) return .{ .fail = ERR_HEAP };
+                if (arena().exhausted) {
+                    return .{ .fail = arena().why orelse ERR_HEAP };
+                }
             },
         }
     }
@@ -215,6 +222,17 @@ pub const Heap = struct {
     peak: usize = 0,
     /// Set when an allocation could not be served. `run_loop` reads it.
     exhausted: bool = false,
+    /// Why the last failure happened, when it was not the heap running dry.
+    /// `run_loop` reports it as the fail-stop text; null means `ERR_HEAP`.
+    why: ?[]const u8 = null,
+
+    /// Latch a failure the caller cannot return as an error (an intrinsic
+    /// template is an expression, not a `try`). `run_loop` turns it into
+    /// `.fail`, so it is a fail-stop and never a panic.
+    pub fn fail(self: *Heap, why: []const u8) void {
+        self.exhausted = true;
+        if (self.why == null) self.why = why;
+    }
 
     pub fn alloc(self: *Heap, n: usize) RuntimeError![]Term {
         if (n == 0) return &.{};
@@ -227,7 +245,7 @@ pub const Heap = struct {
             }
         }
         if (self.top + n > self.cells.len) {
-            self.exhausted = true;
+            self.fail(ERR_HEAP);
             return error.OutOfMemory;
         }
         const b = self.cells[self.top..][0..n];
@@ -258,6 +276,7 @@ pub const Heap = struct {
         self.live = 0;
         self.peak = 0;
         self.exhausted = false;
+        self.why = null;
     }
 
     fn note_alloc(self: *Heap) void {
@@ -385,6 +404,31 @@ pub fn nat_in(n: f64) RuntimeError!u64 {
 pub fn nat_divmod(a: u64, b: u64) struct { u64, u64 } {
     if (b == 0) return .{ 0, a };
     return .{ a / b, a % b };
+}
+
+/// `Nat.add`, with the same `NAT_MAX` fail-stop the C lane's `nat_chk` has.
+/// A template is an expression, so a failure latches and `run_loop` reports it.
+pub fn nat_add(a: Term, b: Term) Term {
+    const n = nat_chk(zig_nat(a) +% zig_nat(b)) catch {
+        arena().fail(ERR_NAT_MAX);
+        return .{ .unit = {} };
+    };
+    return .{ .nat = n };
+}
+
+pub fn nat_mul(a: Term, b: Term) Term {
+    const n = nat_chk(zig_nat(a) *% zig_nat(b)) catch {
+        arena().fail(ERR_NAT_MAX);
+        return .{ .unit = {} };
+    };
+    return .{ .nat = n };
+}
+
+/// `Nat.divmod` as the two-field `Sigma` the C lane builds: `(q, r)`, with the
+/// `(0, a)` rule for a zero divisor.
+pub fn nat_divmod_term(comptime tag: u32, a: Term, b: Term) Term {
+    const qr = nat_divmod(zig_nat(a), zig_nat(b));
+    return zig_ctrn(tag, &.{ .{ .nat = qr[0] }, .{ .nat = qr[1] } });
 }
 
 // F32
@@ -728,6 +772,122 @@ pub fn array_index(i: usize, len: usize) usize {
     return i & (len -% 1);
 }
 
+/// A region: the heap as it was when the frame started. An Array is a slice,
+/// so its block is owned by the frame that made it; when the frame's result
+/// holds no Array, every block allocated since the mark is dead.
+pub const ArrayMark = struct {
+    top: usize,
+    live: usize,
+    free: [HEAP_MAX_FIELDS + 1]usize,
+};
+
+/// Snapshot the heap. Cheap: one frontier, one live count, 33 free heads.
+pub fn array_mark() ArrayMark {
+    const h = arena();
+    return .{ .top = h.top, .live = h.live, .free = h.free };
+}
+
+/// Free everything allocated since `m`. A block never splits or coalesces, so
+/// restoring the frontier and the free heads is exact: the region's cells go
+/// back to being unowned, and the pre-region free lists come back unchanged.
+/// A pre-region block released inside the region stays lost (conservative,
+/// never unsound) — the heap is reset per entry, so it is bounded.
+pub fn array_release_to(m: ArrayMark) void {
+    const h = arena();
+    if (h.top < m.top) return;
+    h.top = m.top;
+    h.free = m.free;
+    if (h.live > m.live) h.live = m.live;
+}
+
+/// Does this value reach an Array? A frame may only release its region when
+/// the answer is no: an Array that escapes is still pointing into it.
+pub fn term_has_arr(t: Term) bool {
+    return switch (t) {
+        .arr => true,
+        .ctr => |c| blk: {
+            for (c.flds) |f| {
+                if (term_has_arr(f)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+// Array primitives
+// ----------------
+// Each takes and returns a `Term`, so an intrinsic template is one call: a
+// `$0` used twice would run its expression twice, and one of those may
+// allocate. A failure is a latched `Step.fail`, never a panic.
+
+/// `Array.new(d, v, lgs)`: `2^d` elements, every one `v`. `d + lgs` past
+/// `ARRAY_DEPTH_MAX` is the depth fail-stop, not a wrap.
+pub fn array_new(d: Term, v: Term, lgs: Term) Term {
+    const l = zig_u32(lgs);
+    if (d.nat > ARRAY_DEPTH_MAX or l > ARRAY_DEPTH_MAX) {
+        arena().fail(ERR_ARRAY_DEPTH);
+        return .{ .unit = {} };
+    }
+    const len = array_len(@intCast(d.nat), l) catch {
+        arena().fail(ERR_ARRAY_DEPTH);
+        return .{ .unit = {} };
+    };
+    const b = arena().alloc(len) catch return .{ .unit = {} };
+    for (b) |*c| c.* = v;
+    return .{ .arr = b };
+}
+
+/// `a[i & (len-1)]`, the read `Array.get` and `Array.get_unchecked` share: the
+/// index wraps, as the JS lane's `$0[$1 & $0.length - 1]` does. A zero-length
+/// array has no cell to hand back, so it yields unit rather than trapping.
+fn array_read(a: Term, i: Term) Term {
+    const b = switch (a) {
+        .arr => |s| s,
+        else => return .{ .unit = {} },
+    };
+    if (b.len == 0) return .{ .unit = {} };
+    return b[array_index(i.u32, b.len)];
+}
+
+/// The `Sigma` a `get`/`size`/`swap` returns: an ordinary two-field
+/// constructor whose fields are copied into a heap block.
+fn array_pair(tag: u32, a: Term, x: Term) Term {
+    return zig_ctrn(tag, &.{ a, x });
+}
+
+pub fn array_get(a: Term, i: Term, comptime tag: u32) Term {
+    return array_pair(tag, a, array_read(a, i));
+}
+
+pub fn array_get_unchecked(a: Term, i: Term, comptime tag: u32) Term {
+    return array_pair(tag, a, array_read(a, i));
+}
+
+pub fn array_size(a: Term, comptime tag: u32) Term {
+    const n = switch (a) {
+        .arr => |s| s.len,
+        else => 0,
+    };
+    return array_pair(tag, a, .{ .nat = n });
+}
+
+pub fn array_set(a: Term, i: Term, v: Term) Term {
+    switch (a) {
+        .arr => |s| if (s.len != 0) {
+            s[array_index(i.u32, s.len)] = v;
+        },
+        else => {},
+    }
+    return a;
+}
+
+pub fn array_swap(a: Term, i: Term, v: Term, comptime tag: u32) Term {
+    const old = array_read(a, i);
+    _ = array_set(a, i, v);
+    return array_pair(tag, a, old);
+}
+
 // Intrinsic helpers
 // -----------------
 // An intrinsic takes a field out of a Term, does the work, and wraps the
@@ -1056,6 +1216,46 @@ test "array_node_len wants halves of equal length" {
     try testing.expectEqual(@as(usize, 8), try array_node_len(4, 4));
     try testing.expectError(error.ArrayNodeLenMismatch, array_node_len(4, 5));
     try testing.expectError(error.ArrayNodeLenMismatch, array_node_len(0, 1));
+}
+
+test "an array region built and released returns live to its start" {
+    arena().reset();
+    const start = arena().live;
+    var k: usize = 0;
+    // 40,000 regions, each building a 64-cell array, reading it and handing
+    // the block back: the frontier never grows, so `live` cannot drift.
+    while (k < 40_000) : (k += 1) {
+        const m = array_mark();
+        const a = array_new(.{ .nat = 6 }, .{ .u32 = 7 }, .{ .u32 = 0 });
+        try testing.expect(a == .arr);
+        try testing.expectEqual(@as(usize, 64), a.arr.len);
+        try testing.expectEqual(@as(u32, 7), array_read(a, .{ .u32 = 63 }).u32);
+        try testing.expect(!term_has_arr(.{ .u32 = 0 }));
+        array_release_to(m);
+    }
+    try testing.expectEqual(start, arena().live);
+    try testing.expectEqual(@as(usize, 0), arena().top);
+    arena().reset();
+}
+
+test "array allocation past the heap is a Step.fail, not a panic" {
+    arena().reset();
+    // One array of 2^16 cells fills the heap exactly; the next one cannot be
+    // served, so the heap latches and `run_loop` reports a fail-stop.
+    const big = array_new(.{ .nat = 16 }, .{ .u32 = 0 }, .{ .u32 = 0 });
+    try testing.expect(big == .arr);
+    try testing.expectEqual(HEAP_CELLS, big.arr.len);
+    try testing.expect(!arena().exhausted);
+    const over = array_new(.{ .nat = 1 }, .{ .u32 = 0 }, .{ .u32 = 0 });
+    try testing.expect(over == .unit);
+    try testing.expect(arena().exhausted);
+    const out = run_loop(run_tail(hog_clo, .{ .unit = {} }));
+    switch (out) {
+        .fail => |why| try testing.expectEqualStrings(ERR_HEAP, why),
+        else => return error.TestUnexpectedResult,
+    }
+    arena().reset();
+    try testing.expectEqual(@as(usize, 0), arena().live);
 }
 
 test "array_index wraps and a zero length does not trap" {
