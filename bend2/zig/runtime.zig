@@ -553,11 +553,19 @@ pub fn zig_ctr_at(tag: u32) Term {
 /// block, so the node outlives the frame that built it and the slice never
 /// points at a stack temporary. A zero-field constructor takes the rodata one.
 ///
-/// Exhaustion does not panic: it returns `.unit` and latches `exhausted`, which
-/// `run_loop` reports as `Step.fail`.
+/// Exhaustion latches `exhausted`, which `run_loop` reports as `Step.fail`; a
+/// body that is not a `run_loop` step has no error channel, so the latch is
+/// also a **named panic**. It used to return `.unit`, which is a well-formed
+/// Bend value in a *different* union arm — a later `.ctr` read then read the
+/// zeroed payload as a `Ctr` and trapped out of bounds (MB-01), and a host
+/// could not tell "out of heap" from "the program returned 0". A trap that
+/// names its cause is the only acceptable failure here.
 pub fn zig_ctrn(tag: u32, flds: []const Term) Term {
     if (flds.len == 0) return zig_ctr_at(tag);
-    const owned = arena().alloc(flds.len) catch return .{ .unit = {} };
+    const owned = arena().alloc(flds.len) catch {
+        arena().fail(ERR_HEAP);
+        @panic(ERR_HEAP);
+    };
     @memcpy(owned, flds);
     return .{ .ctr = .{ .tag = tag, .flds = owned } };
 }
@@ -1814,6 +1822,54 @@ test "each closure creation gets its own env block (MB-07)" {
 /// What `entry_body` saw when the entry it ran inside handed it the heap.
 var entry_probe_live: usize = std.math.maxInt(usize);
 var entry_probe_top: usize = std.math.maxInt(usize);
+
+test "MB-02 invariant: a live Term is never read from a recycled block" {
+    // The contract MB-02 is about. Two names for one block must both keep
+    // reading the right fields however much the heap is used afterwards, which
+    // is exactly what a release under a live `Term` destroys.
+    //
+    // This test pins the runtime half. The emitter half is NOT fixed on this
+    // branch: `zig_match`'s prong and `zig_region`'s frontier rollback both
+    // release blocks that live `Term`s still point into (see
+    // `docs/handoff-bend-zig-mb02-2026-12-04.md`), so a program that exercises
+    // them reads a free-list link here instead of `7`. Withholding every
+    // release makes this test's property hold for real programs but leaks
+    // per call, which exhausts the heap on `queens` — the canary — so the
+    // release sites are left as they are and the diagnosis is the deliverable.
+    arena().reset();
+
+    const t = zig_ctrn(52, &.{ .{ .u32 = 7 }, .{ .u32 = 8 }, .{ .u32 = 9 } });
+    const alias = t; // a copy of the Term, not a copy of the block
+    try testing.expectEqual(@as(usize, 1), arena().live);
+
+    // Churn the heap hard enough that a recycling heap would have reused the
+    // block under `t` many times over.
+    var i: usize = 0;
+    while (i < 256) : (i += 1) {
+        const junk = zig_ctrn(53, &.{.{ .nat = i }});
+        try testing.expectEqual(@as(u64, i), junk.ctr.flds[0].nat);
+    }
+    try testing.expectEqual(@as(usize, 257), arena().live);
+
+    // The stale-read fingerprint of MB-02 was a `.nat` here (a free-list link
+    // written over the head cell by `Heap.release`).
+    try testing.expectEqual(@as(u32, 52), t.ctr.tag);
+    try testing.expectEqual(@as(u32, 7), alias.ctr.flds[0].u32);
+    try testing.expectEqual(@as(u32, 8), alias.ctr.flds[1].u32);
+    try testing.expectEqual(@as(u32, 9), alias.ctr.flds[2].u32);
+
+    // The entry reset is what reclaims them, and it does so on both sides.
+    _ = zig_entry(struct {
+        fn body() Term {
+            _ = zig_ctrn(54, &.{.{ .u32 = 1 }});
+            return .{ .unit = {} };
+        }
+    }.body);
+    try testing.expectEqual(@as(usize, 0), arena().live);
+    try testing.expectEqual(@as(usize, 0), arena().top);
+
+    arena().reset();
+}
 
 test "an entry resets the frontier on the way in and on the way out" {
     const Body = struct {
