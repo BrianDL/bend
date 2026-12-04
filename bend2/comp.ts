@@ -3479,6 +3479,22 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
         }
         return die("the zig target does not handle a partial application yet");
       }
+      // A def applied to fewer arguments than it takes: the value is the same
+      // closure a lambda makes, built now, with a synthesised body that waits
+      // for the rest. `call_eta` is the JS lane's own rule (`js_expr` reaches
+      // it the same way), so both lanes build the same curried closure and the
+      // Zig one is a plain `zig_clo_env` over `zig_lam` — no new mechanism.
+      const eta = call_eta(x);
+      if (eta !== null) {
+        return zig_expr(sc, eta, ty);
+      }
+      // An application whose arguments are all dead is vacuous: an erased
+      // Type argument is not a runtime value, so the value is the function
+      // itself. `js_expr` takes `m.h` here for the same reason; requiring an
+      // `App` keeps a bare Ref, which has no argument to drop, out of it.
+      if (x.$ === "App" && m.args.length === 0 && m.t.$ !== "Ref") {
+        return zig_expr(sc, m.h, ty);
+      }
       return die("the zig target does not handle a partial application yet");
     }
     case "Ctr": {
@@ -3688,7 +3704,16 @@ function zig_func(sc: Scope, tm: HTerm, ty0: HTerm | null, args: string[],
     // one use, not two; a text count would retain for both and leak the
     // surplus, which is what turned `queens` red.
     const uses = rest_use([o.b], o.ps[0]);
-    if (e !== "" && k !== e) {
+    if (e === "") {
+      // An erased (`None`) binder has no slot and no runtime value, so it has
+      // no owner: neither a retain nor the `uses = 0` release below applies,
+      // and a release would name a local that was never declared. The JS lane
+      // binds the same binder to `null`; the unit Term is the Zig spelling of
+      // that, and it compiles if the body ever mentions the name.
+      FL.names.set(o.ps[0].i, "Term{ .unit = {} }");
+      return zig_func(sc, o.b, all.B(o.ps[0]), rest, lc, out);
+    }
+    if (k !== e) {
       // The arm's own name for its first slot: `const k = e;` ALIASES the
       // value, it does not copy it, so the alias itself is `e`'s one owner.
       if (uses === 0) {
