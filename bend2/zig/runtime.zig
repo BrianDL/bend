@@ -337,6 +337,37 @@ pub fn arena() *Heap {
     return &heap_state;
 }
 
+/// One program entry: the bump frontier is per-entry, not process-wide.
+///
+/// `reset` on the way in, so a host that calls `main` twice does not inherit
+/// the first run's `top`, `free`, `live` or `exhausted`; `defer reset` on the
+/// way out, so every exit path — a value, a fail-stop, a trap — leaves the
+/// heap where the next entry expects to find it. Without the entry reset the
+/// frontier only ever grows (MB-03).
+///
+/// Two counters are the entry's *report*, not its state, so they survive the
+/// exit reset: `peak` (the high-water mark of this call) and
+/// `exhausted`/`why` (whether this call ran out). They are cleared on the next
+/// entry, so a host — and a leak measurement — can tell a call that needed 22
+/// blocks from one that needed 32,770.
+///
+/// This does not release a block whose value is never matched: that is MB-03's
+/// second cause (MB-04/MB-05) and it still shows up in `peak` within one call.
+pub fn zig_entry(comptime body: fn () Term) Term {
+    arena().reset();
+    defer {
+        const h = arena();
+        const peak = h.peak;
+        const exhausted = h.exhausted;
+        const why = h.why;
+        h.reset();
+        h.peak = peak;
+        h.exhausted = exhausted;
+        h.why = why;
+    }
+    return body();
+}
+
 /// Free a constructor's field block. The emitted code calls this the moment a
 /// match has copied the fields out into locals: a Bend value is linear, so a
 /// scrutinee is spent once it has been taken apart.
@@ -1378,5 +1409,46 @@ test "a structure built and taken apart leaks nothing" {
     try testing.expectEqual(@as(usize, 1), arena().live);
     al.free(block);
     try testing.expectEqual(start, arena().live);
+    arena().reset();
+}
+
+/// What `entry_body` saw when the entry it ran inside handed it the heap.
+var entry_probe_live: usize = std.math.maxInt(usize);
+var entry_probe_top: usize = std.math.maxInt(usize);
+
+test "an entry resets the frontier on the way in and on the way out" {
+    const Body = struct {
+        fn run() Term {
+            // `zig_entry` reset before calling this: nothing from the previous
+            // call may still be live, and the frontier is back at zero.
+            entry_probe_live = arena().live;
+            entry_probe_top = arena().top;
+            // Leak one block on purpose. A value that is never matched is
+            // never released — MB-03's second cause (MB-04/MB-05) — so `live`
+            // climbs *within* the call and the entry reset cannot fix it.
+            _ = zig_ctrn(7, &.{.{ .u32 = 1 }});
+            return .{ .u32 = 42 };
+        }
+    };
+
+    // A previous call left a block behind and exhausted the frontier.
+    arena().reset();
+    _ = zig_ctrn(9, &.{ .{ .u32 = 1 }, .{ .u32 = 2 } });
+    try testing.expectEqual(@as(usize, 1), arena().live);
+    try testing.expectEqual(@as(usize, 2), arena().top);
+
+    const v = zig_entry(Body.run);
+    try testing.expectEqual(@as(u32, 42), v.u32);
+    // The way in: the body saw an empty heap, not the previous call's.
+    try testing.expectEqual(@as(usize, 0), entry_probe_live);
+    try testing.expectEqual(@as(usize, 0), entry_probe_top);
+    // The way out: `live` is back where it started and the frontier is gone.
+    try testing.expectEqual(@as(usize, 0), arena().live);
+    try testing.expectEqual(@as(usize, 0), arena().top);
+    try testing.expect(!arena().exhausted);
+    // ... but the block the body leaked is still visible as this entry's peak.
+    // That is cause (2) of MB-03, unfixed here and reported, not hidden.
+    try testing.expectEqual(@as(usize, 1), arena().peak);
+
     arena().reset();
 }
