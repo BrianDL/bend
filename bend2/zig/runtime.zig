@@ -684,6 +684,39 @@ pub fn nat_divmod_term(comptime tag: u32, a: Term, b: Term) Term {
     return zig_ctrn(tag, &.{ .{ .nat = qr[0] }, .{ .nat = qr[1] } });
 }
 
+/// `Nat.double` is `Nat.add(n, n)` in both lanes — the C template is
+/// `nat_chk(e, $0 + $0)` and the JS one `nat_chk($0 + $0)` — so it is one
+/// addition of the whole 48-bit value, with the same `NAT_MAX` fail-stop.
+///
+/// The operand is read ONCE: a Nat here is a real `u64`, never an f64, so the
+/// largest safe double (2^47 - 1 -> 2^48 - 2) keeps every bit. Doubling through
+/// an f64 would lose the low bit past 2^53; Nats stop at 2^48 - 1, so the exact
+/// answer is always representable, and the check fires only past `NAT_MAX`.
+pub fn nat_double(t: Term) Term {
+    const n = nat_chk(zig_nat(t) +% zig_nat(t)) catch {
+        arena().fail(ERR_NAT_MAX);
+        return .{ .unit = {} };
+    };
+    return .{ .nat = n };
+}
+
+/// `Nat.cmp`: `LT`/`EQ`/`GT` as the book's zero-field constructors, compared at
+/// the full 48-bit width. Both operands are read once, and each is a `u64`, so
+/// `2^48 - 2` and `2^48 - 1` stay distinct — the C lane's
+/// `(($0 > $1) + ($0 >= $1))` and the JS lane's `cmp_new` agree on that.
+///
+/// The three tags are `comptime` because a zero-field constructor is static
+/// rodata (`EMPTY_CTRS`): the emitter passes the book's `LT`/`EQ`/`GT` tags as
+/// literal numbers, exactly as it passes `$T`/`$F` for a Bool.
+pub fn nat_cmp_term(a: Term, b: Term,
+    comptime lt: u32, comptime eq: u32, comptime gt: u32) Term {
+    const x = zig_nat(a);
+    const y = zig_nat(b);
+    if (x < y) return zig_ctr(lt);
+    if (x == y) return zig_ctr(eq);
+    return zig_ctr(gt);
+}
+
 // F32
 // ===
 
@@ -783,6 +816,65 @@ pub fn f32_read(s: []const u8) ?f32 {
     // `std.fmt.parseFloat` rounds a text to f32 correctly in one step, which is
     // exactly what `RuntimeJs`'s text-based `f32_round` does.
     return std.fmt.parseFloat(f32, s[start..]) catch null;
+}
+
+/// `F32.read` over a `String` Term: `Some{f32}` when the whole text parses,
+/// `None{}` otherwise, which is the C lane's `f32_read` (strtof plus a
+/// whole-text check) and the JS lane's anchored regex.
+///
+/// A `String` has TWO shapes here, so both are read: a `.str` is already UTF-8
+/// bytes, and an `SNil`/`SCon` chain is encoded into a temporary arena block
+/// (a String's Chars are CODEPOINTS) that is released before returning — the
+/// parse copies nothing out. `some`/`none` are the book's `Maybe` tags, passed
+/// by the emitter; `s0`/`scon` are `SNil`/`SCon`, as for the other String ops.
+pub fn f32_read_term(t: Term, s0: u32, scon: u32,
+    comptime some: u32, comptime none: u32) Term {
+    const v = f32_read_string(t, s0, scon) orelse return zig_ctr(none);
+    return zig_ctrn(some, &.{.{ .f32 = v }});
+}
+
+/// The parse behind `f32_read_term`, over either String shape. A heap failure
+/// has already latched `ERR_HEAP` (`alloc` does it), so the `null` it can
+/// return here is never a plausible "did not parse" in a run that continues.
+fn f32_read_string(t: Term, s0: u32, scon: u32) ?f32 {
+    switch (t) {
+        .str => |s| return f32_read(s),
+        else => {},
+    }
+    var n: usize = 0;
+    var count = StrCur{ .cur = t, .s0 = s0, .scon = scon };
+    while (count.next()) |_| n += 1;
+    if (n == 0) return f32_read("");
+    // Four bytes is the widest UTF-8 encoding of one Char, plus the cell rounding.
+    const cells = (n * 4 + @sizeOf(Term) - 1) / @sizeOf(Term);
+    const blk = arena().alloc(cells) catch return null;
+    defer arena().release(blk);
+    const buf = std.mem.sliceAsBytes(blk);
+    var at: usize = 0;
+    var cur = StrCur{ .cur = t, .s0 = s0, .scon = scon };
+    while (cur.next()) |cp| {
+        const c: u21 = if (cp < 0x110000 and (cp < 0xD800 or cp > 0xDFFF))
+            @intCast(cp) else 0xFFFD;
+        at += std.unicode.utf8Encode(c, buf[at..][0..4]) catch 0;
+    }
+    return f32_read(buf[0..at]);
+}
+
+/// `F32.mod`: C's `fmod` and JS's `%` — the remainder takes the sign of the
+/// DIVIDEND, so `-7.5 mod 2 = -1.5` and `7.5 mod -2 = 1.5`. Zig's `@rem` on
+/// floats is exactly `fmod`; `@mod` is the floor-mod (sign of the divisor) that
+/// would answer `0.5 -0.5 0.5` and is NOT what either lane does.
+pub fn f32_mod(a: f32, b: f32) f32 {
+    return @rem(a, b);
+}
+
+/// `F32.pow`: IEEE `pow`, which is what the C lane's `pow` is and what the JS
+/// lane's `Math.pow` is corrected to be — `pow(1, y) = 1` for every `y`,
+/// `pow(-1, ±inf) = 1`, and `pow(0, 0) = 1`. `std.math.pow` carries the same
+/// special cases (`y == 0` and `x == 1` first), and `f32` throughout, so
+/// `4^0.5 = 2`, `2^0.5 = 1.4142135` and `0^0 = 1`.
+pub fn f32_pow(a: f32, b: f32) f32 {
+    return std.math.pow(f32, a, b);
 }
 
 fn is_space(c: u8) bool {
@@ -1334,6 +1426,20 @@ pub fn zig_bool_is(t: Term, comptime t_tag: u32) bool {
     return t.ctr.tag == t_tag;
 }
 
+/// `U32.cmp`: the same three zero-field constructors `nat_cmp_term` builds, on
+/// the UNSIGNED 32-bit value — `4294967295 > 0`, which a signed comparison
+/// would put the other way. The C lane's `(U32_BIN($0, >, $1) +
+/// U32_BIN($0, >=, $1))` and the JS lane's `cmp_new` agree; each operand is
+/// read once here.
+pub fn u32_cmp_term(a: Term, b: Term,
+    comptime lt: u32, comptime eq: u32, comptime gt: u32) Term {
+    const x = zig_u32(a);
+    const y = zig_u32(b);
+    if (x < y) return zig_ctr(lt);
+    if (x == y) return zig_ctr(eq);
+    return zig_ctr(gt);
+}
+
 /// A string term, borrowed from the caller's buffer.
 pub fn zig_str(s: []const u8) Term {
     return .{ .str = s };
@@ -1642,6 +1748,58 @@ test "nat_divmod by zero returns (0, a)" {
     try testing.expectEqual(@as(u64, 0), zero[1]);
 }
 
+test "nat_double is exact at the top of the Nat range" {
+    // 2^47 - 1 doubles to 2^48 - 2, which is the largest safe double and still
+    // below NAT_MAX. A 32-bit or f64 implementation would lose a bit.
+    try testing.expectEqual(@as(u64, 281474976710654),
+        nat_double(.{ .nat = 140737488355327 }).nat);
+    try testing.expectEqual(@as(u64, 6), nat_double(.{ .nat = 3 }).nat);
+    try testing.expectEqual(@as(u64, 0), nat_double(.{ .nat = 0 }).nat);
+    try testing.expectEqual(@as(u64, 2), nat_double(.{ .nat = 1 }).nat);
+    // Past NAT_MAX the fail-stop latches, as `Nat.add` does.
+    arena().reset();
+    const bad = nat_double(.{ .nat = NAT_MAX });
+    try testing.expect(bad == .unit);
+    try testing.expect(arena().exhausted);
+    arena().reset();
+}
+
+test "nat_cmp keeps 2^48-2 and 2^48-1 apart" {
+    const lt: u32 = 11;
+    const eq: u32 = 12;
+    const gt: u32 = 13;
+    const hi: u64 = 281474976710655; // 2^48 - 1
+    const lo: u64 = 281474976710654; // 2^48 - 2
+    try testing.expectEqual(lt,
+        nat_cmp_term(.{ .nat = lo }, .{ .nat = hi }, lt, eq, gt).ctr.tag);
+    try testing.expectEqual(eq,
+        nat_cmp_term(.{ .nat = hi }, .{ .nat = hi }, lt, eq, gt).ctr.tag);
+    try testing.expectEqual(gt,
+        nat_cmp_term(.{ .nat = hi }, .{ .nat = lo }, lt, eq, gt).ctr.tag);
+    // The low end, where every lane agrees.
+    try testing.expectEqual(lt,
+        nat_cmp_term(.{ .nat = 0 }, .{ .nat = 1 }, lt, eq, gt).ctr.tag);
+    try testing.expectEqual(eq,
+        nat_cmp_term(.{ .nat = 0 }, .{ .nat = 0 }, lt, eq, gt).ctr.tag);
+    try testing.expectEqual(gt,
+        nat_cmp_term(.{ .nat = 1 }, .{ .nat = 0 }, lt, eq, gt).ctr.tag);
+}
+
+test "u32_cmp is unsigned at the top bit" {
+    const lt: u32 = 21;
+    const eq: u32 = 22;
+    const gt: u32 = 23;
+    try testing.expectEqual(lt,
+        u32_cmp_term(.{ .u32 = 7 }, .{ .u32 = 9 }, lt, eq, gt).ctr.tag);
+    try testing.expectEqual(eq,
+        u32_cmp_term(.{ .u32 = 9 }, .{ .u32 = 9 }, lt, eq, gt).ctr.tag);
+    // 4294967295 > 0: a signed comparison would answer LT here.
+    try testing.expectEqual(gt,
+        u32_cmp_term(.{ .u32 = 4294967295 }, .{ .u32 = 0 }, lt, eq, gt).ctr.tag);
+    try testing.expectEqual(lt,
+        u32_cmp_term(.{ .u32 = 0 }, .{ .u32 = 4294967295 }, lt, eq, gt).ctr.tag);
+}
+
 test "nat_divmod divides and takes the remainder" {
     const r = nat_divmod(7, 3);
     try testing.expectEqual(@as(u64, 2), r[0]);
@@ -1802,6 +1960,54 @@ test "f32_read rejects what the JS regex rejects" {
     try testing.expectEqual(@as(?f32, null), f32_read("0x10"));
     try testing.expectEqual(@as(?f32, null), f32_read("infinit"));
     try testing.expectEqual(@as(?f32, null), f32_read("nanx"));
+}
+
+test "f32_mod keeps the sign of the dividend" {
+    // fmod / JS `%`: -7.5 mod 2 = -1.5, 7.5 mod -2 = 1.5, -7.5 mod -2 = -1.5.
+    // A floor-mod (Zig's `@mod`, sign of the divisor) answers 0.5 -0.5 0.5.
+    try testing.expectEqual(@as(f32, -1.5), f32_mod(-7.5, 2.0));
+    try testing.expectEqual(@as(f32, 1.5), f32_mod(7.5, -2.0));
+    try testing.expectEqual(@as(f32, -1.5), f32_mod(-7.5, -2.0));
+    try testing.expectEqual(@as(f32, 1.5), f32_mod(7.5, 2.0));
+    // An exact division answers +0, and a zero divisor is NaN as in `fmod`.
+    try testing.expectEqual(@as(u32, 0), f32_bits(f32_mod(4.0, 2.0)));
+    try testing.expect(std.math.isNan(f32_mod(1.5, 0.0)));
+}
+
+test "f32_pow is IEEE pow" {
+    try testing.expectEqual(@as(f32, 2), f32_pow(4.0, 0.5));
+    // 0^0 = 1: the convention both other lanes use.
+    try testing.expectEqual(@as(f32, 1), f32_pow(0.0, 0.0));
+    try testing.expectEqual(f32_bits(@as(f32, 1.4142135)),
+        f32_bits(f32_pow(2.0, 0.5)));
+    try testing.expectEqual(@as(f32, 1024), f32_pow(2.0, 10.0));
+    try testing.expectEqual(@as(f32, 0.25), f32_pow(2.0, -2.0));
+    // The two cases where JS's Math.pow differs from IEEE, and C's `pow` does not.
+    try testing.expectEqual(@as(f32, 1), f32_pow(1.0, std.math.nan(f32)));
+    try testing.expectEqual(@as(f32, 1), f32_pow(-1.0, std.math.inf(f32)));
+}
+
+test "f32_read_term answers Some/None over both String shapes" {
+    arena().reset();
+    // `Maybe`'s tags are the emitter's; any two distinct ones prove the shape.
+    const some: u32 = 31;
+    const none: u32 = 32;
+    const a = f32_read_term(.{ .str = "1.23456789012345" }, str_s0, str_scon, some, none);
+    try testing.expectEqual(some, a.ctr.tag);
+    try testing.expectEqual(f32_bits(@as(f32, 1.2345679)), f32_bits(a.ctr.flds[0].f32));
+    // 16777217 rounds to the even 16777216 in binary32.
+    const b = f32_read_term(.{ .str = "16777217" }, str_s0, str_scon, some, none);
+    try testing.expectEqual(f32_bits(@as(f32, 16777216)), f32_bits(b.ctr.flds[0].f32));
+    const c = f32_read_term(.{ .str = "0.1" }, str_s0, str_scon, some, none);
+    try testing.expectEqual(f32_bits(@as(f32, 0.1)), f32_bits(c.ctr.flds[0].f32));
+    // The chain shape a computed String has, and the None answer.
+    const d = f32_read_term(chain_of(&.{ '1', '.', '5' }), str_s0, str_scon, some, none);
+    try testing.expectEqual(some, d.ctr.tag);
+    try testing.expectEqual(@as(f32, 1.5), d.ctr.flds[0].f32);
+    const e = f32_read_term(chain_of(&.{ 'a', 'b' }), str_s0, str_scon, some, none);
+    try testing.expectEqual(none, e.ctr.tag);
+    try testing.expectEqual(@as(usize, 0), e.ctr.flds.len);
+    arena().reset();
 }
 
 test "char_len reads the UTF-8 lead byte" {
