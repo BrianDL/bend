@@ -164,6 +164,12 @@ let value;
 try {
   value = instance.exports.main();
 } catch (e) {
+  // The module's own panic handler writes the reason to the stderr lane
+  // BEFORE trapping, so the text exists even though the trap carries none.
+  // Print it first: an unnamed trap costs a whole investigation, a named one
+  // is a task.
+  const why = err.join("");
+  if (why.trim()) process.stderr.write(`run_zig_wasm: reason: ${why.trim()}\n`);
   usage(`main trapped: ${e && e.message ? e.message : e}`);
 }
 
