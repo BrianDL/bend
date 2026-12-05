@@ -4062,6 +4062,13 @@ export function zig_lib(book: Bend.Book): string {
   // `main.show` printer `main_pure` builds). `bend_drive` is the runtime's
   // `run_clo` applied to the entry continuation, and `io_print_term` is the
   // same printer `IO.print` uses, so neither half is a second mechanism.
+  // A `main` that still takes runtime arguments has no entry value: the C and
+  // JS lanes refuse to print a function `main`, and calling `bend_main()` with
+  // no arguments was a Zig compile error (`expected 1 argument(s), found 0`).
+  // Name the shape here instead of emitting an entry that cannot build.
+  if (fun_of("main").live.length > 0) {
+    die("the zig target does not handle a main with arguments yet");
+  }
   const drive = io_type(book) !== null
     ? `bend_drive(${main}())` : `${main}()`;
   return `${runtime}\n${zig_eff_prelude()}\n// Program\n// =======\n\n${defs.join("\n\n")}\n\n${clos}${clos === "" ? "" : "\n\n"}`
