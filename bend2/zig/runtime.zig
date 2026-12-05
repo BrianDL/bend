@@ -1441,6 +1441,109 @@ pub fn array_swap(a: Term, i: Term, v: Term, comptime tag: u32) Term {
     return array_pair(tag, a, old);
 }
 
+/// `Array.clone`: the array and an INDEPENDENT copy of it, as the `Sigma` pair
+/// the other Array ops answer. The copy is a fresh block, so a `set` through
+/// one handle is invisible through the other — the C lane's `blk_copy` and the
+/// JS lane's `slice()` do the same. A value that is not a flat array has no
+/// cells to copy, so it comes back beside itself.
+///
+/// The cells are copied as VALUES, like `array_new` fills them: an Array's
+/// block owns only its slice (`Heap.release` is flat), so no element needs a
+/// retain of its own.
+pub fn array_clone(a: Term, comptime tag: u32) Term {
+    switch (a) {
+        .arr => |s| {
+            const b = arena().alloc(s.len) catch return .{ .unit = {} };
+            @memcpy(b, s);
+            return array_pair(tag, a, .{ .arr = b });
+        },
+        else => {
+            // Not a flat array: there are no cells to copy, so the pair names
+            // the value twice and takes the second owner a retain gives it.
+            heap_retain(a);
+            return array_pair(tag, a, a);
+        },
+    }
+}
+
+// Atomic Array ops
+// ----------------
+// The C lane spells these `a32_*` (C11 atomics) and the JS lane `Atomics.*`;
+// both answer the OLD value in a `Sigma` beside the array. There is no
+// concurrency in this lane's harness, so each is the same read-modify-write
+// the C helper performs once its CAS loop succeeds, and the VALUE is what the
+// tests assert. None of them traps on an empty array: `array_read` answers
+// unit and `array_set` writes nothing, like `array_swap`.
+
+/// `Array.atomic.add`: the sum wraps at 2^32 (`+%`), never saturating.
+pub fn array_atomic_add(a: Term, i: Term, v: Term, comptime tag: u32) Term {
+    const old = array_read(a, i);
+    _ = array_set(a, i, zig_u32t(zig_u32(old) +% zig_u32(v)));
+    return array_pair(tag, a, old);
+}
+
+/// `Array.atomic.and`: the bitwise AND over all 32 bits.
+pub fn array_atomic_and(a: Term, i: Term, v: Term, comptime tag: u32) Term {
+    const old = array_read(a, i);
+    _ = array_set(a, i, zig_u32t(zig_u32(old) & zig_u32(v)));
+    return array_pair(tag, a, old);
+}
+
+/// `Array.atomic.or`: the bitwise OR over all 32 bits.
+pub fn array_atomic_or(a: Term, i: Term, v: Term, comptime tag: u32) Term {
+    const old = array_read(a, i);
+    _ = array_set(a, i, zig_u32t(zig_u32(old) | zig_u32(v)));
+    return array_pair(tag, a, old);
+}
+
+/// `Array.atomic.xor`: the bitwise XOR over all 32 bits.
+pub fn array_atomic_xor(a: Term, i: Term, v: Term, comptime tag: u32) Term {
+    const old = array_read(a, i);
+    _ = array_set(a, i, zig_u32t(zig_u32(old) ^ zig_u32(v)));
+    return array_pair(tag, a, old);
+}
+
+/// `Array.atomic.min`: store the smaller, answer the old value.
+pub fn array_atomic_min(a: Term, i: Term, v: Term, comptime tag: u32) Term {
+    const old = array_read(a, i);
+    if (zig_u32(v) < zig_u32(old)) _ = array_set(a, i, v);
+    return array_pair(tag, a, old);
+}
+
+/// `Array.atomic.max`: store the larger, answer the old value.
+pub fn array_atomic_max(a: Term, i: Term, v: Term, comptime tag: u32) Term {
+    const old = array_read(a, i);
+    if (zig_u32(v) > zig_u32(old)) _ = array_set(a, i, v);
+    return array_pair(tag, a, old);
+}
+
+/// `Array.atomic.exch`: store the new value, answer the OLD one.
+pub fn array_atomic_exch(a: Term, i: Term, v: Term, comptime tag: u32) Term {
+    const old = array_read(a, i);
+    _ = array_set(a, i, v);
+    return array_pair(tag, a, old);
+}
+
+/// `Array.atomic.cas`: write `v` only when the cell still holds `x`; answer
+/// the old value either way, so the FAILURE path reports the cell it found and
+/// leaves it untouched (the C lane's `a32_cmpx` does the same).
+pub fn array_atomic_cas(a: Term, i: Term, x: Term, v: Term,
+    comptime tag: u32) Term {
+    const old = array_read(a, i);
+    if (zig_u32(old) == zig_u32(x)) _ = array_set(a, i, v);
+    return array_pair(tag, a, old);
+}
+
+/// `Array.atomic.fadd`: the add rounds to BINARY32, not binary64 —
+/// `2^24 + 1` stays `16777216`, where an f64 add would answer `16777217`.
+/// `zig_f32(old) + zig_f32(v)` has type f32, so Zig rounds it there.
+pub fn array_atomic_fadd(a: Term, i: Term, v: Term, comptime tag: u32) Term {
+    const old = array_read(a, i);
+    const sum = zig_f32(old) + zig_f32(v);
+    _ = array_set(a, i, zig_f32t(sum));
+    return array_pair(tag, a, old);
+}
+
 // Intrinsic helpers
 // -----------------
 // An intrinsic takes a field out of a Term, does the work, and wraps the
@@ -2314,6 +2417,129 @@ test "array_index wraps and a zero length does not trap" {
     try testing.expectEqual(@as(usize, 1), array_index(1, 2));
     try testing.expectEqual(@as(usize, 5), array_index(5, 0));
     try testing.expectEqual(@as(usize, 0), array_index(0, 0));
+}
+
+// Atomic Array ops and Array.clone. Each test builds the array the matching
+// `tests/run/array_atomic_*.bend` builds, calls the runtime function the ZIG
+// text calls, and checks the pair the test's `#|` line asserts: the OLD value
+// and the cell the op left behind. `PAIR` is any Sigma tag; only the fields
+// are read here.
+const PAIR: u32 = 7;
+
+fn cell(a: Term, i: u32) u32 {
+    return array_read(a, .{ .u32 = i }).u32;
+}
+
+test "array_clone copies the cells, so a write through one is unseen" {
+    arena().reset();
+    const a = array_new(.{ .nat = 0 }, .{ .u32 = 1 }, .{ .u32 = 0 });
+    const r = array_clone(a, PAIR);
+    const orig = r.ctr.flds[0];
+    const copy = r.ctr.flds[1];
+    try testing.expect(orig.arr.ptr != copy.arr.ptr);
+    _ = array_set(copy, .{ .u32 = 0 }, .{ .u32 = 9 });
+    try testing.expectEqual(@as(u32, 1), cell(orig, 0));
+    try testing.expectEqual(@as(u32, 9), cell(copy, 0));
+    arena().reset();
+}
+
+test "array_atomic_add wraps at 2^32 and answers the old value" {
+    arena().reset();
+    const a = array_new(.{ .nat = 0 }, .{ .u32 = 4294967295 }, .{ .u32 = 0 });
+    const r = array_atomic_add(a, .{ .u32 = 0 }, .{ .u32 = 1 }, PAIR);
+    try testing.expectEqual(@as(u32, 4294967295), r.ctr.flds[1].u32);
+    try testing.expectEqual(@as(u32, 0), cell(r.ctr.flds[0], 0));
+    arena().reset();
+}
+
+test "array_atomic_and keeps the top bit and answers the old maximum" {
+    arena().reset();
+    const a = array_new(.{ .nat = 0 }, .{ .u32 = 4294967295 }, .{ .u32 = 0 });
+    const r = array_atomic_and(a, .{ .u32 = 0 }, .{ .u32 = 2147483648 }, PAIR);
+    try testing.expectEqual(@as(u32, 4294967295), r.ctr.flds[1].u32);
+    try testing.expectEqual(@as(u32, 2147483648), cell(r.ctr.flds[0], 0));
+    arena().reset();
+}
+
+test "array_atomic_or sets every bit and answers the top bit alone" {
+    arena().reset();
+    const a = array_new(.{ .nat = 0 }, .{ .u32 = 2147483648 }, .{ .u32 = 0 });
+    const r = array_atomic_or(a, .{ .u32 = 0 }, .{ .u32 = 2147483647 }, PAIR);
+    try testing.expectEqual(@as(u32, 2147483648), r.ctr.flds[1].u32);
+    try testing.expectEqual(@as(u32, 4294967295), cell(r.ctr.flds[0], 0));
+    arena().reset();
+}
+
+test "array_atomic_xor clears every bit and answers the old maximum" {
+    arena().reset();
+    const a = array_new(.{ .nat = 0 }, .{ .u32 = 4294967295 }, .{ .u32 = 0 });
+    const r = array_atomic_xor(a, .{ .u32 = 0 }, .{ .u32 = 4294967295 }, PAIR);
+    try testing.expectEqual(@as(u32, 4294967295), r.ctr.flds[1].u32);
+    try testing.expectEqual(@as(u32, 0), cell(r.ctr.flds[0], 0));
+    arena().reset();
+}
+
+test "array_atomic_min stores the smaller, both orderings" {
+    arena().reset();
+    const a = array_new(.{ .nat = 1 }, .{ .u32 = 5 }, .{ .u32 = 0 });
+    _ = array_set(a, .{ .u32 = 1 }, .{ .u32 = 9 });
+    // min(5, 7) keeps 5 and answers 5
+    const r0 = array_atomic_min(a, .{ .u32 = 0 }, .{ .u32 = 7 }, PAIR);
+    try testing.expectEqual(@as(u32, 5), r0.ctr.flds[1].u32);
+    try testing.expectEqual(@as(u32, 5), cell(r0.ctr.flds[0], 0));
+    // min(9, 7) stores 7 and answers 9
+    const r1 = array_atomic_min(r0.ctr.flds[0], .{ .u32 = 1 }, .{ .u32 = 7 }, PAIR);
+    try testing.expectEqual(@as(u32, 9), r1.ctr.flds[1].u32);
+    try testing.expectEqual(@as(u32, 7), cell(r1.ctr.flds[0], 1));
+    arena().reset();
+}
+
+test "array_atomic_max stores the larger, both orderings" {
+    arena().reset();
+    const a = array_new(.{ .nat = 1 }, .{ .u32 = 5 }, .{ .u32 = 0 });
+    _ = array_set(a, .{ .u32 = 1 }, .{ .u32 = 9 });
+    // max(5, 7) stores 7 and answers 5
+    const r0 = array_atomic_max(a, .{ .u32 = 0 }, .{ .u32 = 7 }, PAIR);
+    try testing.expectEqual(@as(u32, 5), r0.ctr.flds[1].u32);
+    try testing.expectEqual(@as(u32, 7), cell(r0.ctr.flds[0], 0));
+    // max(9, 7) keeps 9 and answers 9
+    const r1 = array_atomic_max(r0.ctr.flds[0], .{ .u32 = 1 }, .{ .u32 = 7 }, PAIR);
+    try testing.expectEqual(@as(u32, 9), r1.ctr.flds[1].u32);
+    try testing.expectEqual(@as(u32, 9), cell(r1.ctr.flds[0], 1));
+    arena().reset();
+}
+
+test "array_atomic_exch answers the old value and stores the new" {
+    arena().reset();
+    const a = array_new(.{ .nat = 0 }, .{ .u32 = 11 }, .{ .u32 = 0 });
+    const r = array_atomic_exch(a, .{ .u32 = 0 }, .{ .u32 = 22 }, PAIR);
+    try testing.expectEqual(@as(u32, 11), r.ctr.flds[1].u32);
+    try testing.expectEqual(@as(u32, 22), cell(r.ctr.flds[0], 0));
+    arena().reset();
+}
+
+test "array_atomic_cas writes only on a match, and reports the cell" {
+    arena().reset();
+    const a = array_new(.{ .nat = 0 }, .{ .u32 = 7 }, .{ .u32 = 0 });
+    // expecting 5 with 7 in the cell: NO write, and the answer is 7
+    const bad = array_atomic_cas(a, .{ .u32 = 0 }, .{ .u32 = 5 }, .{ .u32 = 9 }, PAIR);
+    try testing.expectEqual(@as(u32, 7), bad.ctr.flds[1].u32);
+    try testing.expectEqual(@as(u32, 7), cell(bad.ctr.flds[0], 0));
+    // expecting 7 now: the write lands, and the answer is the old 7
+    const ok = array_atomic_cas(bad.ctr.flds[0], .{ .u32 = 0 }, .{ .u32 = 7 }, .{ .u32 = 9 }, PAIR);
+    try testing.expectEqual(@as(u32, 7), ok.ctr.flds[1].u32);
+    try testing.expectEqual(@as(u32, 9), cell(ok.ctr.flds[0], 0));
+    arena().reset();
+}
+
+test "array_atomic_fadd rounds to binary32, not binary64" {
+    arena().reset();
+    // 2^24 + 1 is not f32-representable: an f64 add answers 16777217
+    const a = array_new(.{ .nat = 0 }, .{ .f32 = 16777216.0 }, .{ .u32 = 0 });
+    const r = array_atomic_fadd(a, .{ .u32 = 0 }, .{ .f32 = 1.0 }, PAIR);
+    try testing.expectEqual(@as(f32, 16777216.0), r.ctr.flds[1].f32);
+    try testing.expectEqual(@as(f32, 16777216.0), array_read(r.ctr.flds[0], .{ .u32 = 0 }).f32);
+    arena().reset();
 }
 
 test "run_loop reaches a value" {

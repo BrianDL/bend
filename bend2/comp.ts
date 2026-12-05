@@ -354,9 +354,13 @@ Object.assign(OPERATIONS, {
 
 // `Array` is a heap slice in this lane (`Term.arr`), so every op is ONE
 // runtime call: the ZIG text is an expression, and a `$0` written twice would
-// run its expression — and maybe allocate — twice. `$S` is the book's `Sigma`
-// tag, filled in by `zig_call` the way `$T`/`$F` are. `Array.fork`/`Array.join`
-// are base.bend defs (`(a, a)` and `a`), so they need no entry here.
+// run its expression — and maybe allocate — twice. `$S` is the book's pair
+// constructor tag: the TYPE is `Sigma`, but the value is `Tuple{fst, snd}`
+// (`base.bend`), and a match reads `.ctr.tag`, so the tag must be `Tuple`'s.
+// It used to say `Sigma`, which is not a constructor at all: `zig_tag` then
+// answered 0 and every Array pair was built with a tag no arm could match.
+// `Array.fork`/`Array.join` are base.bend defs (`(a, a)` and `a`), so they
+// need no entry here.
 Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
   new: "array_new($0, $1, $2)",
   get: "array_get($0, $1, $S)",
@@ -365,6 +369,34 @@ Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
   size: "array_size($0, $S)",
   swap: "array_swap($0, $1, $2, $S)",
 }).map(([k, z]) => ["Array." + k, { ...OPERATIONS["Array." + k], ZIG: z }])));
+
+// `Array.clone` answers the book's PAIR — the array it was handed and an
+// INDEPENDENT copy of it — so this lane builds the same `Sigma` pair (`Tuple`
+// constructor) the other Array ops answer. `array_clone` copies the flat slice
+// into a fresh block: the two handles then share no cell, exactly as the C
+// lane's `blk_copy` and the JS lane's `slice()` do.
+Object.assign(OPERATIONS, {
+  "Array.clone": { ...OPERATIONS["Array.clone"], ZIG: "array_clone($0, $S)" },
+});
+
+// The nine `Array.atomic.*` ops. The C lane's `a32_*` helpers and the JS
+// lane's `Atomics.*` both read the cell, compute, store, and answer the OLD
+// value beside the array. The gate runs ONE thread, so a plain
+// read-modify-write gives the same VALUES; the `atomic` in the name is the JS
+// API, not a threading model to reproduce, and a mutex or spin loop would add
+// nothing the tests can see. `$S` is the pair's `Tuple` tag.
+Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
+  add: "array_atomic_add($0, $1, $2, $S)",
+  min: "array_atomic_min($0, $1, $2, $S)",
+  max: "array_atomic_max($0, $1, $2, $S)",
+  and: "array_atomic_and($0, $1, $2, $S)",
+  or: "array_atomic_or($0, $1, $2, $S)",
+  xor: "array_atomic_xor($0, $1, $2, $S)",
+  exch: "array_atomic_exch($0, $1, $2, $S)",
+  cas: "array_atomic_cas($0, $1, $2, $3, $S)",
+  fadd: "array_atomic_fadd($0, $1, $2, $S)",
+}).map(([k, z]) => ["Array.atomic." + k, {
+  ...OPERATIONS["Array.atomic." + k], ZIG: z }])));
 
 // A `String` has TWO shapes in this lane — a `.str` (a literal that did not
 // desugar, a host edge, or a `show` result) and the `SNil`/`SCon` chain the
@@ -3642,7 +3674,7 @@ function zig_call(sc: Scope, k: Name, args: HTerm[]): string {
     // intrinsic that answers one has to build a `.ctr` with the book's tag.
     return tpl(z, xs).replaceAll("$T", String(zig_tag("True")))
       .replaceAll("$F", String(zig_tag("False")))
-      .replaceAll("$S", String(zig_tag("Sigma")))
+      .replaceAll("$S", String(zig_tag("Tuple")))
       .replaceAll("$N", String(zig_tag("SNil")))
       .replaceAll("$C", String(zig_tag("SCon")))
       .replaceAll("$H", String(zig_tag("Chr")))
