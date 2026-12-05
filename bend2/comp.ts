@@ -4056,9 +4056,31 @@ export function zig_lib(book: Bend.Book): string {
   const runtime = fs.readFileSync(new URL("./zig/runtime.zig", import.meta.url),
     "utf8");
   PROBES.length = 1;
+  // The entry contract: what `main` returns is DRIVEN when it is an IO action
+  // and PRINTED when it is a value the `u32` exit code cannot carry — the
+  // shape the C and JS lanes already have (`io_loop` / `io_run`, and the
+  // `main.show` printer `main_pure` builds). `bend_drive` is the runtime's
+  // `run_clo` applied to the entry continuation, and `io_print_term` is the
+  // same printer `IO.print` uses, so neither half is a second mechanism.
+  const drive = io_type(book) !== null
+    ? `bend_drive(${main}())` : `${main}()`;
   return `${runtime}\n${zig_eff_prelude()}\n// Program\n// =======\n\n${defs.join("\n\n")}\n\n${clos}${clos === "" ? "" : "\n\n"}`
+    + `// The entry: main's value, DRIVEN and PRINTED the way the C and JS\n`
+    + `// lanes do it, then narrowed to the u32 exit code the ABI returns.\n`
+    + `fn bend_entry_body() Term {\n`
+    + `    const v = ${drive};\n`
+    + `    return switch (v) {\n`
+    // The three scalars the exit code can carry are answered as they are; the
+    // narrowing happens outside `zig_entry`, where only their payload is read.
+    + `        .u32, .nat, .unit => v,\n`
+    // Everything else is a value the exit code cannot carry, so it is PRINTED
+    // (the C and JS lanes print it too) and the entry answers `Unit`, which is
+    // the exit code 0. A value the printer cannot name is its own named
+    // fail-stop, never `ERR_ENTRY_VALUE` for something printable.
+    + `        else => io_print_term(v),\n`
+    + `    };\n}\n\n`
     + `fn bend_entry() callconv(.c) u32 {\n`
-    + `    const v = zig_entry(${main});\n`
+    + `    const v = zig_entry(bend_entry_body);\n`
     + `    return switch (v) {\n`
     + `        .u32 => |n| n,\n`
     // A `u32` answer is the ABI's own width, and `Unit` is a `main` that
@@ -4072,8 +4094,9 @@ export function zig_lib(book: Bend.Book): string {
     + `            @as(u32, @intCast(n))\n`
     + `        else\n`
     + `            bend_fail(ERR_ENTRY_NAT),\n`
-    // Every other arm is a value the exit code cannot carry: name it and
-    // stop, rather than answer `0`.
+    // `bend_entry_body` prints every other value and answers `Unit`, so this
+    // arm is a value the body could not carry — name it and stop, rather than
+    // answer `0`.
     + `        else => bend_fail(ERR_ENTRY_VALUE),\n`
     + `    };\n}\n\n`
     + `comptime {\n    @export(&bend_entry, .{ .name = "main" });\n}\n`;
