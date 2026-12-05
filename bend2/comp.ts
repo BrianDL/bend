@@ -3864,7 +3864,12 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
   const arm = (h: HTerm, fs: string[],
     pre: (body: string) => string[] = () => []): string => {
     const lines: string[] = [];
-    const fx = { ...sc, fresh: new Map() };
+    // An arm is a nested scope, but the name counter is DEF-wide: a fresh
+    // map here restarts it at 0, so a Let inside the arm mints `_p_0` while
+    // an enclosing scope already declared `_p_0` (#80). Sharing the counter
+    // makes every binder in the def distinct, whether it comes from a Let,
+    // a Lam slot or a Ctr arm.
+    const fx = sc;
     zig_func(fx, h, null, [...fs, ...rest], lc, lines);
     const body = lines.join("\n");
     return [...pre(body), body].join("\n");
@@ -3990,7 +3995,9 @@ function zig_def(k: Name, def: Bend.Def): string {
   const lc: ZigLoop = { loop, at: loop.indexOf(k), pc, vars,
     assigned: new Set() };
   const cases = loop.map((d, i) => {
-    const fx = { ...sc, fresh: new Map() };
+    // Same counter as the enclosing def, for the same reason as `arm` above:
+    // a loop arm is a nested scope, not a new naming universe (#80).
+    const fx = sc;
     const { live: dl, h: dh } = fun_of(d);
     const ps = dl.map(([, x]) => name_local(fx, x));
     const decls = ps.map((p, j) => `const ${p} = ${vars[j]};`);
