@@ -208,7 +208,8 @@ pub fn run_val(first: Step) Term {
     };
 }
 
-/// A `Term` that is not a closure, applied as one.
+/// A `Term` that is not a closure, applied as one — with no continuation on
+/// the other side to hand its value to.
 ///
 /// This is the shape behind `bend: runtime fail-stop`-class traps that named
 /// nothing (#66): the emitter runs a tier-1 effect EAGERLY, so `IO.print`
@@ -219,18 +220,35 @@ pub fn run_val(first: Step) Term {
 /// Naming it here turns the garbage call into a `.fail` that `run_val` panics
 /// with, so the module carries the reason even though a freestanding panic has
 /// no writer (see "Panic" below).
+///
+/// The case this names is now the NARROW one: neither side of the application
+/// is a closure. An eager effect applied to its continuation is not an error
+/// any more — see `run_clo` — so a test that used to die here on a `do` block
+/// either runs or fails for a reason that names something else.
 pub const ERR_NOT_CLO: []const u8 =
-    "bend: applied a value that is not a function (an eager effect answered Unit where its IO continuation was expected)";
+    "bend: applied a value that is not a function and had no continuation to hand it to";
 
 /// Applying a `Term` that holds a closure: the environment comes out of the
 /// `Term`, so the emitter never has to name `Clo` or reach inside the union.
 ///
-/// A `Term` in any other arm is a fail-stop, never a tail built from a
-/// nonexistent function pointer.
+/// A `Term` in any other arm is not a tail built from a nonexistent function
+/// pointer. When the OTHER side is a closure, the application is the one
+/// `base.bend`'s `IO.bind` writes: `m(kont)` where `kont = x => f(x)(k)`.
+/// `m` is a tier-1 effect that already RAN, so it answers the value its lazy
+/// twin would have passed to `kont`; handing that value to `kont` is exactly
+/// the composition `IO.bind`/`IO.pure` describe, and it is what makes a `do`
+/// block of eager effects sequence instead of failing on the first bind.
+/// Nothing is called as code that was not one: `x` must be the closure.
+///
+/// With no closure on either side there is no value and no continuation, and
+/// that is a named fail-stop (`ERR_NOT_CLO`), never a garbage call.
 pub fn run_clo(f: Term, x: Term) Step {
     return switch (f) {
         .clo => |c| run_tail(c, x),
-        else => .{ .fail = ERR_NOT_CLO },
+        else => switch (x) {
+            .clo => |c| run_tail(c, f),
+            else => .{ .fail = ERR_NOT_CLO },
+        },
     };
 }
 
@@ -608,6 +626,60 @@ pub fn zig_entry(comptime body: fn () Term) Term {
         h.why = why;
     }
     return body();
+}
+
+/// The entry's IO continuation: `IO.pure`'s `k`, which answers its argument.
+///
+/// `base.bend` writes an `IO(A)` as `@-R -> @k -> IO.OP<R>` and every
+/// composition (`IO.pure`, `IO.bind`) ends by applying `k` to the value the
+/// action produced. The entry is the outermost `k`: a host asked for a `u32`,
+/// so the value the program's IO settles on is the entry's answer, and there
+/// is nothing left to hand it to.
+fn bend_entry_kont(_: *anyopaque, x: Term) anyerror!Step {
+    return .{ .value = x };
+}
+
+/// How many continuation applications the entry drive may make before it calls
+/// the program non-settling. A `do` block is one closure per statement plus the
+/// lambdas the `IO` type itself adds, so this is far above any real program and
+/// still a bound: a closure that answers itself is a named fail-stop, not a
+/// hang.
+pub const ENTRY_DRIVE_MAX: usize = 1 << 20;
+
+pub const ERR_ENTRY_DRIVE: []const u8 =
+    "bend: main's IO action did not settle: its continuation kept answering another closure";
+
+/// DRIVE what `main` returned, the way the C and JS lanes drive it.
+///
+/// A `main` with an `IO` type answers an ACTION, not a value: the Zig lane
+/// builds it as `zig_clo_env(...)`, which is `IO`'s continuation style, and
+/// hands it back to the entry unapplied. The C and JS lanes apply it to the
+/// runtime's continuation and run the result (`io_loop`, `io_run`); this is
+/// that same application, with `run_clo` doing the applying — the mechanism
+/// the emitted code already uses for `IO.bind`.
+///
+/// It is a LOOP rather than one application because the Zig lane keeps the
+/// lambdas the lazy lanes elide: the erased `@-R` of `IO(A)` is a real closure
+/// here, and every `IO.bind` continuation is one too. Each turn applies the
+/// term to the entry continuation, so a layer that ignores its argument (the
+/// erased one) costs a turn and a layer that is an action runs it. The loop
+/// stops the moment the answer is no longer a closure — a value, which is what
+/// the caller wants — and a term that is not a closure to begin with (a pure
+/// `main`'s `u32`, `String`, tuple) is answered unchanged.
+///
+/// The caller MUST already be inside `zig_entry`: the drive allocates, and the
+/// entry reset is what reclaims it.
+pub fn bend_drive(v: Term) Term {
+    var t = v;
+    var steps: usize = 0;
+    while (t == .clo) {
+        if (steps == ENTRY_DRIVE_MAX) {
+            @panic(ERR_ENTRY_DRIVE);
+        }
+        t = run_val(run_clo(t, .{ .clo = .{ .f = bend_entry_kont, .env = NO_ENV } }));
+        steps += 1;
+    }
+    return t;
 }
 
 /// Free a value's block, and everything that block owns. The emitted code
@@ -2592,6 +2664,71 @@ test "applying a value that is not a closure is a named fail-stop" {
         .value => |v| try testing.expectEqual(@as(u64, 7), v.nat),
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "an eager effect's value is handed to its IO continuation" {
+    // `base.bend`'s `IO.bind(m, f)` is `m(kont)`: the tier-1 effects run
+    // EAGERLY, so `m` is the value they produced rather than a function that
+    // would pass it on. The continuation is the closure on the other side, and
+    // it is applied to that value — this is the composition, not a second one.
+    const k = Term{ .clo = .{ .f = bend_entry_kont, .env = NO_ENV } };
+    for ([_]Term{ .{ .unit = {} }, .{ .nat = 7 }, .{ .u32 = 3 } }) |v| {
+        switch (run_loop(run_clo(v, k))) {
+            .value => |got| try testing.expectEqual(v, got),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    // A value with no continuation either side is still a named fail-stop.
+    switch (run_loop(run_clo(.{ .unit = {} }, .{ .nat = 1 }))) {
+        .fail => |why| try testing.expectEqualStrings(ERR_NOT_CLO, why),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+/// One layer of an IO action: it ignores its argument (the erased `@-R` of
+/// `IO(A)` is a real closure in this lane) and answers the next layer.
+fn drive_layer(_: *anyopaque, _: Term) anyerror!Step {
+    return .{ .value = .{ .clo = .{ .f = drive_final, .env = NO_ENV } } };
+}
+
+/// The action's own continuation layer: it answers the value the program
+/// settles on, and records whether the entry handed it a CONTINUATION (the
+/// closure `bend_drive` applies the action to) rather than a bare `Unit`.
+var drive_kont_was_clo: bool = false;
+fn drive_final(_: *anyopaque, x: Term) anyerror!Step {
+    drive_kont_was_clo = x == .clo;
+    return .{ .value = .{ .nat = 11 } };
+}
+
+test "bend_drive applies an IO action to the entry continuation until it settles" {
+    arena().reset();
+    drive_kont_was_clo = false;
+    const v = zig_entry(struct {
+        fn run() Term {
+            return bend_drive(.{ .clo = .{ .f = drive_layer, .env = NO_ENV } });
+        }
+    }.run);
+    // The two layers were applied to the entry continuation, and the answer is
+    // the value the last one produced — not another closure.
+    try testing.expect(drive_kont_was_clo);
+    try testing.expectEqual(@as(u64, 11), v.nat);
+    // The entry reset reclaims the closures the drive created.
+    try testing.expectEqual(@as(usize, 0), arena().live);
+    arena().reset();
+}
+
+test "bend_drive answers a value that is not a closure unchanged" {
+    // A pure `main`'s value is not an action: driving it must not apply it.
+    arena().reset();
+    const u = bend_drive(.{ .u32 = 42 });
+    try testing.expectEqual(@as(u32, 42), u.u32);
+    const n = bend_drive(.{ .nat = 9007199254740993 });
+    try testing.expectEqual(@as(u64, 9007199254740993), n.nat);
+    const s = bend_drive(.{ .str = "y" });
+    try testing.expectEqualStrings("y", s.str);
+    try testing.expect(ENTRY_DRIVE_MAX > 0);
+    try testing.expect(std.mem.startsWith(u8, ERR_ENTRY_DRIVE, "bend: "));
+    arena().reset();
 }
 
 test "a fail-stop's text is what the panic handler is handed" {
