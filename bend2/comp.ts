@@ -3890,7 +3890,15 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
     const body = lines.join("\n");
     return [...pre(body), body].join("\n");
   };
-  const lift = (h: HTerm, body: string, s: string, fs: string[]): string[] => {
+  // `at` names the expression a field is read from and `owned` says whether
+  // that expression already answers ONE owner of it. A constructor's field is
+  // read out of the block the scrutinee owns (`s.ctr.flds[j]`), so the arm
+  // needs `u` retains and the scrutinee's release takes one back; an Array
+  // match helper (`array_leaf_item`/`array_low`/`array_high`) hands back a
+  // value the caller owns, so `u - 1` retains make up the count.
+  const lift = (h: HTerm, body: string, s: string, fs: string[],
+    at: (j: number) => string = (j) => `${s}.ctr.flds[${j}]`,
+    owned = false): string[] => {
     const out: string[] = [];
     const top = term_strip(h);
     const o = top.$ === "Lam" ? term_open(top) : null;
@@ -3902,8 +3910,8 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
       // the TERM: two arms of a nested match are one use, not two.
       const u = o !== null && o.ps[j] !== undefined
         ? Math.max(1, rest_use([o.b], o.ps[j])) : 1;
-      out.push(`const ${f} = ${s}.ctr.flds[${j}];`,
-        ...Array(u).fill(`heap_retain(${f});`));
+      out.push(`const ${f} = ${at(j)};`,
+        ...Array(owned ? u - 1 : u).fill(`heap_retain(${f});`));
     });
     out.push(`heap_release(${s});`);
     return out;
@@ -3946,6 +3954,31 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
     return void out.push(text);
   }
   const arms = mat_ctrs(x, adt);
+  if (adt.k === "Array") {
+    // An Array match is the JS lane's `length === 1` test and its two `slice`
+    // eliminations, NOT a tag switch: the same value reaches this match FLAT
+    // (an `array_new`/`array_set` result, which is what the JS lane has) or
+    // node-shaped (an `ALeaf`/`ANode` literal). `array_is_leaf` answers the
+    // one test both shapes agree on, and the helpers hand back an owned field
+    // for either shape, so `heap_release(s)` below is the only release.
+    const wild = arms.find(([k]) => k === "" || k === "_");
+    const branch = (k: string, gets: string[]): string => {
+      const e = arms.find(([n]) => n === k) ?? wild;
+      if (e === undefined) {
+        return zig_lines(`_ = ${s};`, 4);
+      }
+      const [n, h] = e;
+      if (n === "" || n === "_") {
+        return zig_lines(arm(h, [], () => [`heap_release(${s});`]), 4);
+      }
+      const fs = gets.map((_, j) => `${s}_f${j}`);
+      return zig_lines(arm(h, fs, (body) =>
+        lift(h, body, s, fs, (j) => gets[j], true)), 4);
+    };
+    return void out.push(`if (array_is_leaf(${s})) {\n`
+      + `${branch("ALeaf", [`array_leaf_item(${s})`])}\n} else {\n`
+      + `${branch("ANode", [`array_low(${s})`, `array_high(${s})`])}\n}`);
+  }
   const prongs = arms.map(([k, h]) => {
     if (k === "" || k === "_") {
       return `    else => {\n${zig_lines(arm(h, [], () => [`heap_release(${s});`]), 8)}\n    },`;

@@ -1463,16 +1463,88 @@ pub fn array_new(d: Term, v: Term, lgs: Term) Term {
     return .{ .arr = b };
 }
 
+// An Array value has TWO shapes in this lane, and every primitive here accepts
+// both (they are the same value, not two types):
+//
+//   * FLAT — `Term{ .arr = slice }`, what `array_new` / `array_clone` build and
+//     what the JS lane has (one JS array). `array_index` is its whole rule.
+//   * NODE-SHAPED — `Term{ .ctr }` with tag `ALeaf` (one cell) or `ANode` (the
+//     concatenation of its two halves), which is what the emitted code builds
+//     for an array LITERAL (`zig_ctrn(27/28, ...)`). The JS lane lowers the same
+//     literal to `[x]` / `array_node(xs, ys)`, i.e. to a FLAT array, so the two
+//     shapes must answer the same reads, the same length and the same writes.
+//
+// The tags are the book's, fixed by `base.bend` declaring `Array` before every
+// program's own types; `zig_tag` in `comp.ts` numbers them the same way.
+pub const ARRAY_LEAF_TAG: u32 = 27;
+pub const ARRAY_NODE_TAG: u32 = 28;
+
+/// The number of cells an Array value holds, in EITHER shape: a flat slice
+/// answers its length, a node answers the number of leaves it concatenates.
+fn array_cells(a: Term) usize {
+    return switch (a) {
+        .arr => |s| s.len,
+        .ctr => |c| if (c.tag == ARRAY_LEAF_TAG) 1 else if (c.tag == ARRAY_NODE_TAG
+            and c.flds.len >= 2)
+            array_cells(c.flds[0]) + array_cells(c.flds[1])
+        else
+            0,
+        else => 0,
+    };
+}
+
+/// The cell `i` names, `i` already masked into `[0, len)`. A node descends by
+/// the length of its LOW half, which is the flat order the JS lane's
+/// `array_node` (a concatenation) builds, so index `i` reads the same element
+/// in both shapes.
+fn array_cell(a: Term, i: usize) Term {
+    switch (a) {
+        .arr => |s| return if (i < s.len) s[i] else .{ .unit = {} },
+        .ctr => |c| {
+            if (c.tag == ARRAY_LEAF_TAG) {
+                return if (c.flds.len == 0) .{ .unit = {} } else c.flds[0];
+            }
+            if (c.tag == ARRAY_NODE_TAG and c.flds.len >= 2) {
+                const lo = array_cells(c.flds[0]);
+                return if (i < lo) array_cell(c.flds[0], i)
+                else array_cell(c.flds[1], i - lo);
+            }
+            return .{ .unit = {} };
+        },
+        else => return .{ .unit = {} },
+    }
+}
+
+/// Store into cell `i`, in place, in either shape. In place is the contract
+/// `array_swap`/`array_atomic_*` already rely on: they answer the array they
+/// were handed, not the one `array_set` returns. A node's leaf is a heap
+/// block (`zig_ctrn` copies the fields into one), so the write lands where
+/// every copy of the node can see it.
+fn array_put(a: Term, i: usize, v: Term) void {
+    switch (a) {
+        .arr => |s| if (i < s.len) {
+            s[i] = v;
+        },
+        .ctr => |c| {
+            if (c.tag == ARRAY_LEAF_TAG) {
+                if (c.flds.len != 0) @constCast(c.flds)[0] = v;
+            } else if (c.tag == ARRAY_NODE_TAG and c.flds.len >= 2) {
+                const lo = array_cells(c.flds[0]);
+                if (i < lo) array_put(c.flds[0], i, v)
+                else array_put(c.flds[1], i - lo, v);
+            }
+        },
+        else => {},
+    }
+}
+
 /// `a[i & (len-1)]`, the read `Array.get` and `Array.get_unchecked` share: the
 /// index wraps, as the JS lane's `$0[$1 & $0.length - 1]` does. A zero-length
 /// array has no cell to hand back, so it yields unit rather than trapping.
 fn array_read(a: Term, i: Term) Term {
-    const b = switch (a) {
-        .arr => |s| s,
-        else => return .{ .unit = {} },
-    };
-    if (b.len == 0) return .{ .unit = {} };
-    return b[array_index(i.u32, b.len)];
+    const n = array_cells(a);
+    if (n == 0) return .{ .unit = {} };
+    return array_cell(a, array_index(i.u32, n));
 }
 
 /// The `Sigma` a `get`/`size`/`swap` returns: an ordinary two-field
@@ -1490,21 +1562,79 @@ pub fn array_get_unchecked(a: Term, i: Term, comptime tag: u32) Term {
 }
 
 pub fn array_size(a: Term, comptime tag: u32) Term {
-    const n = switch (a) {
-        .arr => |s| s.len,
-        else => 0,
-    };
-    return array_pair(tag, a, .{ .nat = n });
+    return array_pair(tag, a, .{ .nat = array_cells(a) });
 }
 
 pub fn array_set(a: Term, i: Term, v: Term) Term {
-    switch (a) {
-        .arr => |s| if (s.len != 0) {
-            s[array_index(i.u32, s.len)] = v;
-        },
-        else => {},
-    }
+    const n = array_cells(a);
+    if (n != 0) array_put(a, array_index(i.u32, n), v);
     return a;
+}
+
+// Array match helpers
+// -------------------
+// An emitted `match` on an Array is the JS lane's `length === 1` test plus its
+// two `slice` eliminations (`OPTIMIZED.Array` in `comp.ts`), and it must accept
+// both shapes: a flat 16-cell array splits in half, and so does an `ANode`.
+// Each helper answers a Term with ONE owner the caller holds, so the emitted
+// arm retains it `uses - 1` more times and then releases the scrutinee.
+
+/// The `ALeaf` test: exactly one cell, in either shape.
+pub fn array_is_leaf(a: Term) bool {
+    return switch (a) {
+        .arr => |s| s.len == 1,
+        .ctr => |c| c.tag == ARRAY_LEAF_TAG,
+        else => false,
+    };
+}
+
+/// The value a `+1` owner of `t` is worth: the helper's answer is OWNED.
+fn array_take(t: Term) Term {
+    heap_retain(t);
+    return t;
+}
+
+/// The `ALeaf{x}` arm's `x`.
+pub fn array_leaf_item(a: Term) Term {
+    return switch (a) {
+        .arr => |s| if (s.len == 0) .{ .unit = {} } else array_take(s[0]),
+        .ctr => |c| if (c.tag == ARRAY_LEAF_TAG and c.flds.len != 0)
+            array_take(c.flds[0])
+        else
+            .{ .unit = {} },
+        else => .{ .unit = {} },
+    };
+}
+
+/// `ANode`'s low (`hi == false`) or high half. A node-shaped array already HAS
+/// the half, so it is handed back with an owner of its own; a flat array has no
+/// half to point at, so one is copied out — `slice`, exactly as the JS lane and
+/// the C lane's `blk_half` do, and a write to the copy is invisible through the
+/// parent until the arm rebuilds an `ANode` from it.
+fn array_half(a: Term, hi: bool) Term {
+    switch (a) {
+        .arr => |s| {
+            const half = s.len >> 1;
+            const b = arena().alloc(half) catch return .{ .unit = {} };
+            @memcpy(b, s[if (hi) half else 0 ..][0..half]);
+            return .{ .arr = b };
+        },
+        .ctr => |c| {
+            if (c.tag == ARRAY_NODE_TAG and c.flds.len >= 2) {
+                return array_take(c.flds[if (hi) 1 else 0]);
+            }
+            return .{ .unit = {} };
+        },
+        else => return .{ .unit = {} },
+    }
+}
+
+pub fn array_low(a: Term) Term {
+    return array_half(a, false);
+}
+
+pub fn array_high(a: Term) Term {
+    return array_half(a, true);
 }
 
 pub fn array_swap(a: Term, i: Term, v: Term, comptime tag: u32) Term {
