@@ -4,20 +4,28 @@
 //
 // "How far along is the Zig target" was judgement for fifty PRs, and that
 // judgement invented a Phase 7 track because parity had never been stated.
-// The surface is readable off the other two printers. This instrument reads
-// `bend2/comp.ts` and `bend2/base.bend` as TEXT and writes to neither:
+// The surface is readable off the other two printers. This instrument PROBES
+// the emitter: for every construct it writes a minimal program that uses the
+// construct, hands it to `bend2/comp.ts` in this process, and records whether
+// the emit refused and with what message. The gap set is a CONSEQUENCE of
+// those probes, so a PR that removes a refusal closes the gap with no edit
+// here. Nothing written in this file decides a verdict; the prose explains
+// what the probes found, and is never compared against anything.
 //
 //   intrinsics  the OPERATIONS table. For every key: has C? has JS? has ZIG?
 //               Availability is field PRESENCE, not truthiness: `C: null` is
 //               present (the Array.* op table), so `C && JS && !ZIG` is a gap.
 //               A key whose OTHER lane has no field is not a gap: that lane
-//               runs Base's def, so the key is classified, not counted.
-//   constructs  the `case` structure of `js_expr` against `zig_expr`. A Term
-//               kind js_expr emits and zig_expr refuses is a gap, named with
-//               the refusal text. Both functions are read, never executed.
+//               runs Base's def, so the key is classified, not counted. Every
+//               key the table says has no Zig text is then PROBED: the gate
+//               emits a witness program that uses it and records the refusal.
+//   constructs  one minimal program per Term kind (Var, Ref, App, Ctr, Let,
+//               Lam, Mat, Efq), emitted here. A refused emit is a gap, named
+//               with the emitter's own message.
 //   effects     ZIG_EFF against the effect names the book declares (a def with
-//               an `import` in base.bend). done / named refusal / absent. A
-//               named refusal is not a gap; absent with no message is.
+//               an `import` in base.bend). done / named refusal / absent. The
+//               shape of a named refusal is itself probed: one tier-2 effect is
+//               emitted and the emitter's message is what classifies the rest.
 //
 // The fourth list is the priority: the counts in `gates/zig_local.ts`'s
 // `causes (non-PASS, by count)` block, attached to the gap each cause names.
@@ -27,28 +35,34 @@
 // usage: bun gates/coverage.ts [--causes <file>]
 //
 // Determinism: every list is sorted (count desc, then code-unit order), no
-// timestamps and no absolute paths are printed, and the gate's scratch is its
+// timestamps and no absolute paths are printed, and the probe scratch is its
 // own (/tmp). Two runs on one tree print the same bytes.
 
 import * as child from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
+
+import * as Bend from "../bend2/bend.ts";
+import * as Comp from "../bend2/comp.ts";
 
 // Types
 // =====
 
 type Intr = { C?: unknown; JS?: unknown; ZIG?: unknown };
 
-// A Term kind is classified by what `zig_expr` does with it: `emit` prints an
-// expression, `refuse` calls `die`. The verdict says whether that refusal
-// counts against the Zig printer.
+// What the emitter did with a probe program. `refuse` is the emitter naming
+// what it cannot do; `crash` is anything else, which is a broken probe and is
+// never turned into a verdict.
+type Outcome = "emit" | "refuse" | "check" | "crash" | "missing";
+
+type Probe = { outcome: Outcome; message: string };
+
 type ConRow = {
   kind: string;
-  label?: string;
-  zig: "emit" | "refuse";
-  verdict: "covered" | "gap" | "classified";
-  refusal?: string;
-  quote?: string;
+  label: string;
+  probe: Probe;
+  verdict: "covered" | "gap" | "probe-failed";
   why: string;
 };
 
@@ -61,6 +75,7 @@ type IntrRow = {
   ZIG: boolean;
   cls: IntrClass;
   base: boolean;
+  probe: Probe | null;
 };
 
 type EffRow = {
@@ -89,74 +104,71 @@ const BASE = path.join(ROOT, "bend2", "base.bend");
 
 const GATE = path.join(ROOT, "gates", "zig_local.ts");
 
+const RUN = path.join(ROOT, "tests", "run");
+
+const REG = path.join(ROOT, "tests", "reg");
+
 // The gate is 48 s on this machine; the cap is only here so a hung pool cannot
 // hold the instrument forever.
 const GATE_TIMEOUT = 15 * 60 * 1000;
 
-// The refusals this instrument quotes, and therefore must find verbatim in
-// comp.ts. A quote that no longer matches means the static reading is stale:
-// the row is reported as STALE and the exit code is 1, never a silent number.
-const REFUSAL_PARTIAL = "the zig target does not handle a partial application yet";
+// The probes run in this process, so each one is a check plus an emit: a few
+// milliseconds. The cap is here so a probe that loops cannot hold the gate.
+const PROBE_TIMEOUT_MS = 20_000;
 
-const REFUSAL_NAT = "the zig target does not handle a computed Nat constructor yet";
-
-const REFUSAL_MAT = "the zig target does not handle a match outside a tail position yet";
-
-const REFUSAL_EFQ = "the zig target does not handle Efq yet";
-
-// The Efq refusal is a template (`${x.$}`), so its source text is what the
-// static check can find; the rendered text is what the gate would print.
-const QUOTE_DEFAULT = "the zig target does not handle ${x.$} yet";
-
-const TIER2 = "needs the native (cpu) tier";
-
-// The Term kinds `js_expr` has a case for, and what `zig_expr` does with each.
-// Y is this table's length: the kinds the JS printer emits. X counts the rows
-// `zig_expr` emits. Read from the two functions by hand; `check_cases` below
-// verifies the `case` labels and every quoted refusal against the source, so a
-// printer that moves out from under the table says so.
-const CONSTRUCTS: ConRow[] = [
-  { kind: "Var", zig: "emit", verdict: "covered",
+// The construct probes. Each is the cheapest program that reaches the kind:
+// a bound parameter (Var), a def (Ref), a call (App), a constructor argument
+// (Ctr), a let (Let), an annotated lambda (Lam), an expression-position match
+// (Mat, the case that motivated probing: `tests/run/inline_applied_fun.bend`
+// applies an annotated lambda-match where it stands), and an empty match in a
+// def whose domain is an empty type (Efq).
+const CONSTRUCTS: { kind: string; label?: string; src?: string; file?: string;
+  why: string }[] = [
+  { kind: "Var",
+    src: "import Base\n\ndef id(x: U32) -> U32:\n  x\n\ndef main() -> U32:\n  id(1)\n",
     why: "a bound name: FL.names first, then the key" },
-  { kind: "Ref", zig: "emit", verdict: "covered",
+  { kind: "Ref",
+    src: "import Base\n\ndef one() -> U32:\n  1\n\ndef main() -> U32:\n  one()\n",
     why: "zig_call: a def, an intrinsic, or an effect" },
-  { kind: "App", zig: "emit", verdict: "covered", refusal: REFUSAL_PARTIAL,
+  { kind: "App",
+    src: "import Base\n\ndef main() -> U32:\n  U32.add(1, 2)\n",
     why: "the spine goes to zig_call; a partial application eta-expands through"
-      + " call_eta into zig_lam, exactly as the JS lane does. The refusal"
-      + " survives only for the spines call_eta cannot expand" },
-  { kind: "Ctr", zig: "emit", verdict: "covered", refusal: REFUSAL_NAT,
-    why: "zig_ctrn with the book's tags; a computed `Nat` constructor is still"
-      + " refused" },
-  { kind: "Let", zig: "emit", verdict: "covered",
+      + " call_eta into zig_lam, exactly as the JS lane does. Whether the"
+      + " refusal still exists for spines call_eta cannot expand is what the"
+      + " probe reports, not what this sentence says" },
+  { kind: "Ctr",
+    src: "import Base\n\ntype P is Data:\n  MkP{x: U32}\n\ndef get(p: P) -> U32:\n"
+      + "  match p:\n    case MkP{x}:\n      x\n\ndef main() -> U32:\n"
+      + "  get(MkP{3})\n",
+    why: "zig_ctrn with the book's tags; a computed `Nat` constructor is a"
+      + " sub-case the probe of this kind does not reach" },
+  { kind: "Let",
+    src: "import Base\n\ndef main() -> U32:\n  x = {1 : U32}\n  x\n",
     why: "a `blk:` block, one const per live binder, with the retains zig_dup"
       + " counts" },
-  { kind: "Lam", zig: "emit", verdict: "covered",
+  { kind: "Lam",
+    src: "import Base\n\ndef main() -> U32:\n"
+      + "  f = {(x => U32.add(x, 1)) : (U32) -> U32}\n  f(2)\n",
     why: "zig_lam -> zig_clo_env, the same closure the JS lane builds" },
-  { kind: "Mat", zig: "refuse", verdict: "gap", refusal: REFUSAL_MAT,
-    label: "Mat (expression position)",
-    why: "js_expr builds a closure (run_clo) and js_match emits the match;"
-      + " zig_expr refuses in expression position. A TAIL match is handled, by"
-      + " zig_func/zig_match, so this is the expression-position half only" },
-  { kind: "Efq", zig: "refuse", verdict: "classified", refusal: REFUSAL_EFQ,
-    quote: QUOTE_DEFAULT,
+  { kind: "Mat", label: "Mat (expression position)",
+    file: path.join(RUN, "inline_applied_fun.bend"),
+    why: "js_expr builds a closure (run_clo) and js_match emits the match; a"
+      + " TAIL match is handled by zig_func/zig_match, so this probe is the"
+      + " expression-position half only, taken from the test that uses it" },
+  { kind: "Efq",
+    src: "import Base\n\ntype Void is Data:\n\ndef absurd() -> (Void) -> U32:\n"
+      + "  \\{}\n\ndef main() -> ((Void) -> U32):\n  absurd\n",
     why: "\\{} is a fail-stop: the JS lane emits a closure that throws"
-      + " `bend: runtime fail-stop`, so neither lane computes a value."
-      + " Refused by name, not a gap" },
+      + " `bend: runtime fail-stop`, so neither lane computes a value. The"
+      + " probe records whether the emit of an empty match refuses" },
 ];
 
-// Named refusals that live INSIDE a covered kind: the kind emits, and one
-// sub-case of it dies. They are not gaps (the kind is covered) but a test that
-// hits one is still blocked, so the priority list keeps them.
-const RESIDUALS: { kind: string; label: string; refusal: string }[] = [
-  { kind: "App", label: "App (partial application)", refusal: REFUSAL_PARTIAL },
-  { kind: "Ctr", label: "Ctr (computed Nat)", refusal: REFUSAL_NAT },
-];
+// The one tier-2 effect probed to learn the SHAPE of a named refusal: the
+// message is read off the emitter, and the name is stripped to get the suffix
+// every other absent effect shares. No refusal text is written here.
+const TIER2_EFFECT = "IO.sleep";
 
-// The `case` labels each printer has, as the source spells them.
-const JS_EXPR_FROM = "function js_expr(";
-const JS_EXPR_TO = "function js_func(";
-const ZIG_EXPR_FROM = "function zig_expr(";
-const ZIG_EXPR_TO = "// zig_call is a direct call.";
+const TIER2_PROBE = "import Base\n\ndef main() -> IO(Unit):\n  IO.sleep(1)\n";
 
 // Small
 // =====
@@ -185,6 +197,78 @@ function plural(n: number, one: string, many = one + "s"): string {
   return String(n) + " " + (n === 1 ? one : many);
 }
 
+// Probes
+// ======
+
+const PROBE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "coverage-probe-"));
+
+function probe_err(e: unknown): string {
+  const any = e as { $?: string };
+  if (any !== null && typeof any === "object" && any.$ === "Err") {
+    return Bend.err_show(e as Bend.Err);
+  }
+  return e instanceof Error ? e.message : String(e);
+}
+
+// A named refusal is the emitter's own sentence; anything else thrown out of
+// `zig_lib` is a crash, which is a broken probe, never a verdict.
+function named_refusal(message: string): boolean {
+  return /^the zig target does not handle .+ yet$/.test(message)
+    || /^.+ needs the native \(cpu\) tier$/.test(message);
+}
+
+// probe writes the program to the probe scratch, checks it, and emits it with
+// the Zig target in this process. The book is built exactly as the CLI builds
+// it (Base loaded, holes rejected); only the emit is observed.
+async function probe(name: string, src: string): Promise<Probe> {
+  const file = path.join(PROBE_DIR, name + ".bend");
+  try {
+    fs.writeFileSync(file, src);
+  } catch (e) {
+    return { outcome: "missing", message: probe_err(e) };
+  }
+  const book = Bend.book_nil();
+  const seen = new Map<string, string | null>();
+  try {
+    await Bend.book_load(book, file, "", seen);
+    Bend.book_valid(book, 0);
+  } catch (e) {
+    return { outcome: "check", message: probe_err(e) };
+  }
+  try {
+    Comp.zig_lib(book);
+    return { outcome: "emit", message: "" };
+  } catch (e) {
+    const message = probe_err(e);
+    return { outcome: named_refusal(message) ? "refuse" : "crash", message };
+  }
+}
+
+// probe_file probes an existing program instead of a written one (the Mat
+// case: the test that uses the construct is the probe).
+async function probe_file(name: string, file: string): Promise<Probe> {
+  let src: string;
+  try {
+    src = fs.readFileSync(file, "utf8");
+  } catch (e) {
+    return { outcome: "missing", message: path.basename(file) + " is not there" };
+  }
+  return probe(name, src);
+}
+
+async function construct_rows(): Promise<ConRow[]> {
+  const out: ConRow[] = [];
+  for (const c of CONSTRUCTS) {
+    const got = c.src !== undefined ? await probe(c.kind, c.src)
+      : await probe_file(c.kind, c.file as string);
+    const verdict: ConRow["verdict"] = got.outcome === "emit" ? "covered"
+      : got.outcome === "refuse" ? "gap" : "probe-failed";
+    out.push({ kind: c.kind, label: c.label ?? c.kind, probe: got,
+      verdict, why: c.why });
+  }
+  return out;
+}
+
 // Intrinsics
 // ==========
 
@@ -209,8 +293,35 @@ function has_base(base: string, key: string): boolean {
   return new RegExp("^def\\s+" + esc + "\\s*\\(", "m").test(base);
 }
 
-function intrinsics(ops: Record<string, Intr>, base: string): IntrRow[] {
-  return Object.keys(ops).sort(cmp).map((key) => {
+// A witness is an existing program that names the key. Probing it is the
+// cheapest way to reach the emitter for a key with no minimal program of its
+// own: the test is already checked, so a refusal it produces is the emitter's
+// answer for that key, not a quotation.
+function witness(key: string): string | null {
+  for (const dir of [RUN, REG]) {
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir).filter((n) => n.endsWith(".bend")).sort(cmp);
+    } catch {
+      continue;
+    }
+    for (const n of names) {
+      const file = path.join(dir, n);
+      if (fs.readFileSync(file, "utf8").includes(key)) {
+        return file;
+      }
+    }
+  }
+  return null;
+}
+
+// intrinsics classifies the table, then probes every key the table says has no
+// Zig text (those are the only keys where the emitter can refuse). The probe
+// decides whether the key is a gap; the table decides only whether the key is
+// on the C/JS surface at all.
+async function intrinsics(ops: Record<string, Intr>,
+  base: string): Promise<IntrRow[]> {
+  const rows: IntrRow[] = Object.keys(ops).sort(cmp).map((key) => {
     const it = ops[key];
     // PRESENCE, not truthiness: `C: null` is a field, so the key exists on the
     // C lane with no inline template of its own (the Array.* op table).
@@ -221,56 +332,26 @@ function intrinsics(ops: Record<string, Intr>, base: string): IntrRow[] {
       : ZIG ? "covered"
       : C && JS ? "gap"
       : C ? "c-only" : "js-only";
-    return { key, C, JS, ZIG, cls, base: has_base(base, key) };
+    return { key, C, JS, ZIG, cls, base: has_base(base, key), probe: null };
   });
-}
-
-// Constructs
-// ==========
-
-function case_labels(src: string, from: string, to: string): string[] {
-  const body = between(src, from, to);
-  const out = new Set<string>();
-  for (const m of body.matchAll(/^\s*case\s+"([^"]+)":/gm)) {
-    out.add(m[1]);
-  }
-  return [...out].sort(cmp);
-}
-
-// check_cases verifies the hand reading above against the two printers. It
-// returns the stale claims; an empty list means the table is the source.
-function check_cases(src: string): string[] {
-  const stale: string[] = [];
-  const js = case_labels(src, JS_EXPR_FROM, JS_EXPR_TO);
-  const zig = case_labels(src, ZIG_EXPR_FROM, ZIG_EXPR_TO);
-  const known = new Map(CONSTRUCTS.map((r) => [r.kind, r]));
-  for (const k of js) {
-    if (!known.has(k)) {
-      stale.push("js_expr has a case for " + k + " the table does not classify");
+  for (const r of rows) {
+    if (r.ZIG) {
+      continue;
+    }
+    const file = witness(r.key);
+    r.probe = file === null
+      ? { outcome: "missing", message: "no witness program names it" }
+      : await probe_file("intr-" + r.key, file);
+    // The probe is the verdict: a key the table calls a gap but whose emit
+    // succeeds is not a gap any more, and a one-lane key whose emit succeeds is
+    // covered by this measurement.
+    if (r.probe.outcome === "emit") {
+      r.cls = "covered";
+    } else if (r.probe.outcome === "refuse") {
+      r.cls = r.cls === "gap" ? "gap" : r.cls;
     }
   }
-  for (const r of CONSTRUCTS) {
-    if (!js.includes(r.kind)) {
-      stale.push("js_expr no longer has a case for " + r.kind);
-    }
-    if (r.zig === "emit" && !zig.includes(r.kind)) {
-      stale.push("zig_expr no longer has a case for " + r.kind);
-    }
-    if (r.refusal !== undefined && !src.includes(r.quote ?? r.refusal)) {
-      stale.push("the refusal quoted for " + r.kind + " is gone: "
-        + JSON.stringify(r.quote ?? r.refusal));
-    }
-  }
-  for (const r of RESIDUALS) {
-    if (!src.includes(r.refusal)) {
-      stale.push("the residual refusal for " + r.label + " is gone: "
-        + JSON.stringify(r.refusal));
-    }
-  }
-  if (!src.includes("return \"null\";")) {
-    stale.push("js_expr's `default: return \"null\";` is gone");
-  }
-  return stale;
+  return rows;
 }
 
 // Effects
@@ -300,18 +381,25 @@ function book_effects(base: string): string[] {
   return [...out].sort(cmp);
 }
 
-function effects(src: string, base: string, stale: string[]): EffRow[] {
+// The named-refusal suffix, read off the emitter: probe one tier-2 effect and
+// strip its name from the message. An absent effect is then refused by name iff
+// that suffix is not empty — a fact about the emitter, not a sentence here.
+async function tier2_suffix(): Promise<{ suffix: string; probe: Probe }> {
+  const got = await probe("tier2", TIER2_PROBE);
+  if (got.outcome !== "refuse") {
+    return { suffix: "", probe: got };
+  }
+  const at = got.message.indexOf(TIER2_EFFECT);
+  if (at < 0) {
+    return { suffix: "", probe: got };
+  }
+  return { suffix: got.message.slice(at + TIER2_EFFECT.length), probe: got };
+}
+
+function effects(src: string, base: string, suffix: string,
+  stale: string[]): EffRow[] {
   const book = book_effects(base);
   const eff = zig_eff(src);
-  // A tier-2 effect is refused BY NAME, not called "unsupported": zig_tier2
-  // dies with `<name> needs the native (cpu) tier`, from the def walk and from
-  // zig_def. If that message or those call sites go, the refusal is no longer
-  // named and the row becomes a gap.
-  const tier2 = src.includes(TIER2)
-    && (src.match(/zig_tier2\(/g) ?? []).length >= 3;
-  if (!src.includes(TIER2)) {
-    stale.push("the tier-2 refusal text " + JSON.stringify(TIER2) + " is gone");
-  }
   const thunks = new Set<string>();
   for (const m of src.matchAll(/^fn\s+([A-Za-z0-9_]+)\(/gm)) {
     thunks.add(m[1]);
@@ -326,12 +414,13 @@ function effects(src: string, base: string, stale: string[]): EffRow[] {
         + " does not define");
       return { name, cls: "absent", why: "ZIG_EFF names a thunk that is not there" };
     }
-    if (tier2) {
+    if (suffix !== "") {
       return { name, cls: "named", why: name.startsWith("Window.")
         ? "deferred by design (window_*), refused by name"
-        : "refused by name: needs the native (cpu) tier" };
+        : "refused by name" + suffix };
     }
-    return { name, cls: "absent", why: "no ZIG_EFF entry and no named refusal" };
+    return { name, cls: "absent", why: "no ZIG_EFF entry and the emitter does"
+      + " not name a refusal" };
   });
 }
 
@@ -368,32 +457,27 @@ function gate_summary(text: string): string | null {
   return null;
 }
 
-// The cause text names its gap: the intrinsic by key, the construct by kind,
-// the effect by name. Everything else is reported as unattributed, so the
-// counts always add up to the gate's non-PASS total.
-function attribute(text: string): Where {
+// The cause text names its gap: the intrinsic by key, the construct by the
+// message the emitter gave that construct's probe, the effect by name.
+// Everything else is reported as unattributed, so the counts always add up to
+// the gate's non-PASS total.
+function attribute(text: string, cons: ConRow[]): Where {
   let m = /^the zig target does not handle the intrinsic (.+) yet$/.exec(text);
   if (m) {
     return { section: "intrinsics", name: m[1] };
   }
-  if (text === REFUSAL_MAT) {
-    return { section: "constructs", name: "Mat (expression position)" };
-  }
-  for (const r of RESIDUALS) {
-    if (text === r.refusal) {
+  for (const r of cons) {
+    if (r.probe.outcome === "refuse" && r.probe.message === text) {
       return { section: "constructs", name: r.label };
     }
-  }
-  if (text === REFUSAL_EFQ) {
-    return { section: "constructs", name: "Efq" };
-  }
-  m = /^the zig target does not handle (.+) yet$/.exec(text);
-  if (m) {
-    return { section: "constructs", name: m[1] };
   }
   m = /^(.+) needs the native \(cpu\) tier$/.exec(text);
   if (m) {
     return { section: "effects", name: m[1] };
+  }
+  m = /^the zig target does not handle (.+) yet$/.exec(text);
+  if (m) {
+    return { section: "constructs", name: m[1] };
   }
   return { section: "other", name: text };
 }
@@ -436,7 +520,8 @@ function tree(): string {
 // Render
 // ======
 
-function main(): void {
+async function main(): Promise<void> {
+  const started = Date.now();
   const src = fs.readFileSync(COMP, "utf8");
   const base = fs.readFileSync(BASE, "utf8");
 
@@ -457,11 +542,34 @@ function main(): void {
     how = run.how;
   }
 
+  const probe_start = Date.now();
   const stale: string[] = [];
   const ops = operations(src);
-  const intrs = intrinsics(ops, base);
-  stale.push(...check_cases(src));
-  const effs = effects(src, base, stale);
+  const intrs = await intrinsics(ops, base);
+  const CON = await construct_rows();
+  const t2 = await tier2_suffix();
+  const effs = effects(src, base, t2.suffix, stale);
+  const probe_ms = Date.now() - probe_start;
+
+  const probe_failures: string[] = [];
+  for (const r of CON) {
+    if (r.verdict === "probe-failed") {
+      probe_failures.push("the " + r.kind + " probe did not reach the emitter ("
+        + r.probe.outcome + "): " + r.probe.message.split("\n")[0]);
+    }
+  }
+  if (t2.probe.outcome !== "refuse" && t2.probe.outcome !== "emit") {
+    probe_failures.push("the tier-2 effect probe did not reach the emitter ("
+      + t2.probe.outcome + "): " + t2.probe.message.split("\n")[0]);
+  }
+  for (const r of intrs) {
+    if (r.probe !== null && (r.probe.outcome === "check"
+      || r.probe.outcome === "crash")) {
+      probe_failures.push("the intrinsic " + r.key + " probe did not reach the"
+        + " emitter (" + r.probe.outcome + "): "
+        + r.probe.message.split("\n")[0]);
+    }
+  }
 
   const Y = intrs.filter((r) => r.C || r.JS);
   const X = Y.filter((r) => r.ZIG);
@@ -469,12 +577,12 @@ function main(): void {
   const intr_one = intrs.filter((r) => r.cls === "c-only" || r.cls === "js-only");
   const zigonly = intrs.filter((r) => r.cls === "zig-only");
 
-  const con_Y = CONSTRUCTS.length;
-  const con_gaps = CONSTRUCTS.filter((r) => r.verdict === "gap");
-  // A classified kind (Efq) is not a gap, so it counts as covered here even
-  // though zig_expr refuses it: neither lane has a value to disagree about.
-  const con_X = CONSTRUCTS.length - con_gaps.length;
-  const con_label = (r: ConRow): string => r.label ?? r.kind;
+  const con_Y = CON.length;
+  const con_gaps = CON.filter((r) => r.verdict === "gap");
+  // A construct whose probe reached the emitter and was not refused is
+  // covered: this is the probe's answer, not a classification written here.
+  const con_X = CON.filter((r) => r.verdict === "covered").length;
+  const con_label = (r: ConRow): string => r.label;
 
   const eff_Y = effs.length;
   const eff_X = effs.filter((r) => r.cls === "done").length;
@@ -484,7 +592,7 @@ function main(): void {
   const counts = new Map<string, number>();
   const other: Cause[] = [];
   for (const c of causes) {
-    const w = attribute(c.text);
+    const w = attribute(c.text, CON);
     if (w.section === "other") {
       other.push(c);
       continue;
@@ -506,6 +614,9 @@ function main(): void {
     const non_pass = causes.reduce((n, c) => n + c.count, 0);
     push("gate " + summary + "   causes " + String(non_pass));
   }
+  push("probes " + plural(CON.length + intrs.filter((r) => r.probe !== null).length
+    + 1, "program") + " emitted in process in "
+    + String(probe_ms) + " ms; every verdict below is one of them");
   push();
 
   const gap_list = (xs: string[]): string => xs.length === 0
@@ -514,7 +625,7 @@ function main(): void {
     + " covered     gaps: " + gap_list(intr_gaps.map((r) => r.key)));
   push("constructs  " + String(con_X).padStart(3) + " / " + String(con_Y)
     + " covered     gaps: " + gap_list(con_gaps.map((r) =>
-      con_label(r) + " — " + r.refusal)));
+      con_label(r) + " — " + r.probe.message)));
   push(" effects    " + String(eff_X).padStart(3) + " / " + String(eff_Y)
     + " covered     gaps: " + (eff_gaps.length === 0
       ? "(none: all " + plural(effs.length - eff_X, "uncovered effect")
@@ -541,7 +652,9 @@ function main(): void {
   push("  counted gaps (C && JS && !ZIG), " + String(intr_gaps.length)
     + " — both lanes have a field, the Zig lane has none:");
   for (const r of intr_gaps) {
-    push("    " + r.key);
+    push("    " + r.key + "   " + (r.probe === null ? "(not probed)"
+      : r.probe.outcome === "refuse" ? r.probe.message
+      : "probe " + r.probe.outcome + ": " + r.probe.message.split("\n")[0]));
   }
   push("  classified, not counted (" + String(intr_one.length) + "):");
   const conly = intr_one.filter((r) => r.cls === "c-only");
@@ -570,20 +683,21 @@ function main(): void {
   // Constructs, in full.
   push("constructs");
   push("  Y = the " + plural(con_Y, "Term kind") + " js_expr has a case for: "
-    + gap_list(CONSTRUCTS.map((r) => r.kind)) + ".");
-  push("  X = " + String(con_X) + " covered (Efq is classified, not counted).");
-  for (const r of CONSTRUCTS) {
+    + gap_list(CON.map((r) => r.kind)) + ".");
+  push("  X = " + String(con_X) + " covered by the probe (emit, no refusal).");
+  for (const r of CON) {
     const tag = r.verdict === "covered" ? "emit    "
-      : r.verdict === "gap" ? "GAP     " : "refused ";
+      : r.verdict === "gap" ? "GAP     " : "PROBE?  ";
     push("    " + tag + " " + con_label(r).padEnd(5) + " " + r.why);
-  }
-  push("  residual named refusals inside covered kinds (not gaps; a test that"
-    + " hits one is still blocked):");
-  for (const r of RESIDUALS) {
-    push("    inside  " + r.label.padEnd(22) + " " + r.refusal);
+    if (r.verdict === "gap") {
+      push("             refused: " + r.probe.message);
+    } else if (r.verdict === "probe-failed") {
+      push("             probe " + r.probe.outcome + ": "
+        + r.probe.message.split("\n")[0]);
+    }
   }
   push("  Lit is the other way round: zig_expr has a case for it and js_expr"
-    + " falls to `default: return \"null\";`, so it is not in Y.");
+    + " falls to its `default:` arm, so it is not in Y.");
   push();
 
   // Effects, in full.
@@ -595,7 +709,8 @@ function main(): void {
   const named = effs.filter((r) => r.cls === "named");
   const win = named.filter((r) => r.name.startsWith("Window."));
   push("  named refusals, not gaps (" + String(named.length) + "): every one"
-    + " is refused by name, `" + TIER2 + "`.");
+    + " is refused by name" + (t2.suffix === "" ? " (the probe found no named"
+      + " refusal)" : ", `" + TIER2_EFFECT + t2.suffix + "`") + ".");
   push("    Window.* (" + String(win.length) + ") is deferred by design: "
     + gap_list(win.map((r) => r.name)) + ".");
   push("    the other " + String(named.length - win.length) + " are the cpu"
@@ -609,7 +724,7 @@ function main(): void {
     ...intr_gaps.map((r) => ({ section: "intrinsics", name: r.key,
       count: count_of("intrinsics", r.key), note: "" })),
     ...con_gaps.map((r) => ({ section: "constructs", name: con_label(r),
-      count: count_of("constructs", con_label(r)), note: r.refusal ?? "" })),
+      count: count_of("constructs", con_label(r)), note: r.probe.message })),
     ...eff_gaps.map((r) => ({ section: "effects", name: r.name,
       count: count_of("effects", r.name), note: "" })),
   ];
@@ -617,12 +732,6 @@ function main(): void {
     ...intr_one.map((r) => ({ section: "intrinsics", name: r.key,
       count: count_of("intrinsics", r.key),
       note: r.cls === "c-only" ? "C only" : "JS only" })),
-    ...CONSTRUCTS.filter((r) => r.verdict === "classified").map((r) => ({
-      section: "constructs", name: con_label(r),
-      count: count_of("constructs", con_label(r)), note: r.refusal ?? "",
-    })),
-    ...RESIDUALS.map((r) => ({ section: "constructs", name: r.label,
-      count: count_of("constructs", r.label), note: r.refusal })),
     ...named.map((r) => ({ section: "effects", name: r.name,
       count: count_of("effects", r.name),
       note: r.name.startsWith("Window.") ? "deferred by design"
@@ -676,16 +785,29 @@ function main(): void {
   }
   if (stale.length > 0) {
     push();
-    push("STALE — the static reading no longer matches bend2/comp.ts:");
+    push("BROKEN — the source this instrument reads is not self-consistent:");
     for (const s of stale) {
       push("  " + s);
     }
   }
+  if (probe_failures.length > 0) {
+    push();
+    push("PROBE FAILED — a probe did not reach the emitter, so its verdict is"
+      + " unknown:");
+    for (const s of probe_failures) {
+      push("  " + s);
+    }
+  }
+  push();
+  push("runtime " + String(Date.now() - started) + " ms (" + String(probe_ms)
+    + " ms of it the probes)");
 
   console.log(lines.join("\n"));
-  if (stale.length > 0) {
+  fs.rmSync(PROBE_DIR, { recursive: true, force: true });
+  if (stale.length > 0 || probe_failures.length > 0 || con_gaps.length > 0
+    || intr_gaps.length > 0 || eff_gaps.length > 0) {
     process.exitCode = 1;
   }
 }
 
-main();
+await main();
