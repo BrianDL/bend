@@ -37,9 +37,12 @@
 //!   * `run_clo` — it wraps a JS function in an arrow so a self-jump does not
 //!     re-enter the wrapper (`f.j`). `Clo` is already a bare function pointer
 //!     plus an env, so no wrapper exists and `run_tail` needs no `f.j` check.
-//!   * all of `io_*`, `cli`, `io_sys` — `wasm32-freestanding` has no fds, no
-//!     argv and no host, so there is nothing for them to talk to. Effects, IO
-//!     and argv arrive with the emitter, not with this file.
+//!   * the printing effects, `cli` and `io_sys` — `io_print`, `io_print_err`,
+//!     `io_write` and `io_random_u32` are host imports the emitter declares
+//!     (`ZIG_EFF_PRELUDE`), and the file, socket, process and thread effects
+//!     need an operating system this target does not have. The two tier-2
+//!     effects that need a host but no OS — `IO.now` and `IO.args` — are
+//!     host imports HERE, unwired; see "Tier-2 effects" below.
 //!   * `array_new` / `array_node` / `array_swap` allocation — the arena belongs
 //!     to the emitter; this file only has the arithmetic and the checks.
 //!   * `str_out` / `str_in` — JS's packed-Char replacement of lone surrogates
@@ -1281,6 +1284,128 @@ pub fn io_bytes(sink: *const fn ([*]const u8, usize) callconv(.c) void, t: Term,
     };
 }
 
+// Tier-2 effects
+// --------------
+
+// Two effects need a host but no operating system: a clock, and the program's
+// arguments. `wasm32-freestanding` has neither — no clock and no argv — so both
+// are `extern "env"` imports, exactly like `io_print` and `io_random_u32` in
+// the emitter's effect prelude: the host running the module supplies the body
+// (`tools/run_zig_wasm.mjs`).
+//
+// NEITHER IS WIRED YET. `ZIG_EFF` has no entry for either, so no emitted module
+// references `io_now_term`/`io_args_term`, and a `wasm32` module's import
+// section carries an import only for a function it actually calls. An unwired
+// module is therefore byte-for-byte the module it was before these were added,
+// and the host object may supply both whether or not a module asks for them.
+
+/// `IO.now`: milliseconds from the host's monotonic clock. A `u64` return is
+/// an `i64` on the wire, so a JS host must answer a `BigInt`.
+extern "env" fn io_now_ms() u64;
+
+/// `IO.args`: the program's arguments, NUL-separated UTF-8, written by the
+/// host into `buf`. The return is the TOTAL length of the blob, so a call with
+/// `cap` 0 reports the size without writing and the runtime allocates exactly
+/// once.
+///
+/// The blob is `argv[0]\0argv[1]\0…\0argv[n-1]` with no trailing NUL, and
+/// `argv[0]` is the program as invoked: the C lane's `io_argv` order and the JS
+/// lane's `cli_args` order. A NUL cannot occur inside an argument, which is
+/// what makes the separator unambiguous.
+extern "env" fn io_args_blob(buf: [*]u8, cap: usize) usize;
+
+/// A host millisecond stamp as `IO.now` answers it: a Nat.
+///
+/// No `nat_chk`: 2^48-1 ms is 8,919 years of uptime, so a monotonic clock
+/// cannot leave the Nat range. The C lane's `(Term)(io_tick() / 1000000)` is
+/// the same bare cast, and `Math.floor(performance.now())` is the JS lane's.
+fn io_now_at(ms: u64) Term {
+    return .{ .nat = ms };
+}
+
+/// `IO.now` as the emitter calls it: the host's clock as a `Term`. It takes no
+/// arguments, so wiring it is one `ZIG_EFF` entry and no prelude change
+/// (`"IO.now": "io_now_term"`).
+///
+/// The stamp is passed through unchanged. `RuntimeJs` answers a `Number` and
+/// the C lane a `Term` cast from `io_tick() / 1000000`, so milliseconds is the
+/// unit both lanes agree on, not seconds and not a tick count.
+pub fn io_now_term() Term {
+    return io_now_at(io_now_ms());
+}
+
+/// Storage for the size-only call: the host writes nothing when `cap` is 0, but
+/// the ABI still wants a real pointer into the module's memory.
+var io_args_probe: [1]u8 = undefined;
+
+/// The argument blob the host wrote, in a PINNED heap block (see `show_buf`).
+/// The `.str` heads `io_args_from` builds borrow it, and a `Term.str` can be
+/// stored and read after the effect that produced it — including across a heap
+/// release beside it — so the bytes live to the end of the entry, where
+/// `zig_entry`'s reset reclaims them. A host that supplies nothing (a `0`-length
+/// blob) answers the empty slice: the documented empty default, not a trap.
+fn io_args_all() []const u8 {
+    const need = io_args_blob(&io_args_probe, 0);
+    if (need == 0) return &.{};
+    const cells = (need + @sizeOf(Term) - 1) / @sizeOf(Term);
+    const block = arena().alloc_pinned(cells) catch {
+        arena().fail(ERR_HEAP);
+        @panic(ERR_HEAP);
+    };
+    const buf = std.mem.sliceAsBytes(block);
+    // A host that wrote fewer bytes than it announced still cannot make this
+    // read past the block: the slice is clamped to what was allocated.
+    const got = io_args_blob(buf.ptr, need);
+    return buf[0..@min(got, need)];
+}
+
+/// A NUL-separated blob as the `List<String>` `IO.args` answers: one `Con` per
+/// argument, `argv[0]` first, `Nil` at the end — the C lane's `io_args_with`
+/// loop, which walks `io_argv` from the last argument back to `argv[0]` so the
+/// head comes out first.
+///
+/// A head is a `.str` borrowing the blob, because the Zig lane's `String` is
+/// UTF-8 bytes (a literal's shape), not a `Char` cons-chain. `nil_tag` and
+/// `con_tag` are the book's `Nil`/`Con` tags, which only the emitter knows —
+/// the same reason `io_bytes` takes `s0`/`scon`.
+///
+/// The walk is from the end so the head comes out `argv[0]`; an empty blob is
+/// `Nil`, and a separator at index 0 is a real empty `argv[0]`, not the end.
+fn io_args_from(blob: []const u8, nil_tag: u32, con_tag: u32) Term {
+    var xs = zig_ctr_at(nil_tag);
+    if (blob.len == 0) return xs;
+    var end = blob.len;
+    while (true) {
+        const sep = std.mem.lastIndexOfScalar(u8, blob[0..end], 0);
+        const start = if (sep) |i| i + 1 else 0;
+        xs = zig_ctrn(con_tag, &.{ .{ .str = blob[start..end] }, xs });
+        if (sep == null) return xs;
+        if (sep.? == 0) {
+            // `"\x00x"` is the empty string then "x": argv[0] is empty, and
+            // it is an argument like any other.
+            return zig_ctrn(con_tag, &.{ .{ .str = blob[0..0] }, xs });
+        }
+        end = sep.?;
+    }
+}
+
+/// `IO.args` as the emitter calls it: the host's arguments as a
+/// `List<String>`.
+///
+/// It needs the book's `Nil`/`Con` tags, which is the one thing a `ZIG_EFF`
+/// entry cannot pass: the entry is called with the arguments the Bend call
+/// site applied, and `IO.args()` applies none. Wiring it therefore needs a
+/// two-line prelude thunk that bakes the tags in, exactly as `io_print_term`
+/// bakes `s0`/`scon` into `io_bytes`:
+///
+///     fn io_args_term() Term { return io_args_of(${nil}, ${con}); }
+///
+/// `nil` and `con` are `zig_tag("Nil")` and `zig_tag("Con")`, and the entry is
+/// then `"IO.args": "io_args_term"`. Nothing else in this file changes.
+pub fn io_args_term(nil_tag: u32, con_tag: u32) Term {
+    return io_args_from(io_args_all(), nil_tag, con_tag);
+}
+
 /// A value the exported `u32` exit code cannot carry is a fail-stop at the
 /// C-ABI boundary, never a plausible number: `0` is an answer too, so it may
 /// not double as "I could not represent this" (MB-12).
@@ -2050,4 +2175,73 @@ test "io_bytes prints a String, a cons-chain String, and names anything else" {
     // A constructor of the wrong shape is not silently treated as text either.
     try testing.expectError(error.NotAString, io_bytes(&sink_write, zig_ctrn(7, &.{.{ .u32 = 1 }}), s0, scon));
     try testing.expectEqualStrings(ERR_IO_NOT_STRING, err_text(error.NotAString));
+}
+
+// Tier-2 effects
+// --------------
+//
+// Both effects reach a host through an `extern "env"` import, which a native
+// `zig test` binary cannot link: the test calls the pure half (`io_now_at`,
+// `io_args_from`) with the value a stub host would return, which is the whole
+// of what the effect adds. The wrappers that call the import are covered by
+// compiling a module for `wasm32-freestanding` and running it under
+// `tools/run_zig_wasm.mjs`, where the host is real.
+
+test "io_now_term answers a host millisecond stamp as a Nat" {
+    // The stub host value: a monotonic clock a little past the epoch.
+    const stub_ms: u64 = 1700000000123;
+    const t = io_now_at(stub_ms);
+    try testing.expectEqual(@as(u64, 1700000000123), zig_nat(t));
+    try testing.expectEqual(.nat, std.meta.activeTag(t));
+
+    // A zero stamp is a real answer, not "the host had no clock".
+    const zero = io_now_at(0);
+    try testing.expectEqual(@as(u64, 0), zig_nat(zero));
+
+    // The full Nat range survives: no truncation to 32 bits.
+    const big = io_now_at(NAT_MAX);
+    try testing.expectEqual(NAT_MAX, zig_nat(big));
+}
+
+test "io_args_from builds the host's NUL-separated arguments as a List<String>" {
+    // The stub host value and the book's two tags, as the emitter would pass
+    // them. The tags are arbitrary here: the shape is what is under test.
+    const stub_blob = "prog\x00--flag";
+    const nil_tag: u32 = 3;
+    const con_tag: u32 = 4;
+
+    const xs = io_args_from(stub_blob, nil_tag, con_tag);
+    // Head first, the way `io_argv` and `cli_args` order them.
+    try testing.expectEqual(con_tag, xs.ctr.tag);
+    try testing.expectEqualStrings("prog", xs.ctr.flds[0].str);
+    const second = xs.ctr.flds[1];
+    try testing.expectEqual(con_tag, second.ctr.tag);
+    try testing.expectEqualStrings("--flag", second.ctr.flds[0].str);
+    // The tail is the empty list, a zero-field `Nil`: no cell, no owner.
+    const nil = second.ctr.flds[1];
+    try testing.expectEqual(nil_tag, nil.ctr.tag);
+    try testing.expectEqual(@as(usize, 0), nil.ctr.flds.len);
+
+    // One argument is one `Con`.
+    const one = io_args_from("solo", nil_tag, con_tag);
+    try testing.expectEqual(con_tag, one.ctr.tag);
+    try testing.expectEqualStrings("solo", one.ctr.flds[0].str);
+    try testing.expectEqual(nil_tag, one.ctr.flds[1].ctr.tag);
+
+    // A leading separator is an EMPTY argv[0], not the end of the blob.
+    const empty_head = io_args_from("\x00x", nil_tag, con_tag);
+    try testing.expectEqual(con_tag, empty_head.ctr.tag);
+    try testing.expectEqualStrings("", empty_head.ctr.flds[0].str);
+    try testing.expectEqualStrings("x", empty_head.ctr.flds[1].ctr.flds[0].str);
+    try testing.expectEqual(nil_tag, empty_head.ctr.flds[1].ctr.flds[1].ctr.tag);
+
+    // The documented empty default: a host that supplies nothing is `Nil`,
+    // not a trap and not a `Con` with an empty head.
+    const none = io_args_from("", nil_tag, con_tag);
+    try testing.expectEqual(nil_tag, none.ctr.tag);
+    try testing.expectEqual(@as(usize, 0), none.ctr.flds.len);
+
+    // The heads borrow the blob: no copy, so the bytes are the host's.
+    try testing.expectEqual(@as(usize, 4), xs.ctr.flds[0].str.len);
+    try testing.expectEqual(@as(u8, 'p'), xs.ctr.flds[0].str[0]);
 }
