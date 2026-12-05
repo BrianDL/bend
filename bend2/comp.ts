@@ -347,6 +347,22 @@ Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
   swap: "array_swap($0, $1, $2, $S)",
 }).map(([k, z]) => ["Array." + k, { ...OPERATIONS["Array." + k], ZIG: z }])));
 
+// A `String` has TWO shapes in this lane — a `.str` (a literal that did not
+// desugar, a host edge, or a `show` result) and the `SNil`/`SCon` chain the
+// emitter builds for a computed String — so each of these is ONE runtime call
+// that walks both, for the reason the Array ops are: a `$0` written twice
+// would run its expression twice. `$N`/`$C`/`$H` are the book's `SNil`,
+// `SCon` and `Chr` tags, filled in by `zig_call` beside `$T`/`$F`/`$S`.
+// `String.append` answers with a CHAIN even for `.str` operands, because the
+// base.bend String defs that consume it `match` on it and a match reads
+// `.ctr.tag`.
+Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
+  append: "string_append($0, $1, $N, $C, $H)",
+  eq: "string_eq($0, $1, $N, $C, $T, $F)",
+  length: "string_length($0, $N, $C)",
+  contains: "string_contains_term($0, $1, $N, $C, $T, $F)",
+}).map(([k, z]) => ["String." + k, { ...OPERATIONS["String." + k], ZIG: z }])));
+
 // Optimized
 // ---------
 
@@ -3593,9 +3609,14 @@ function zig_call(sc: Scope, k: Name, args: HTerm[]): string {
     if (z === undefined) {
       return die(`the zig target does not handle the intrinsic ${k} yet`);
     }
+    // `$N`/`$C`/`$H` are `SNil`/`SCon`/`Chr`, the three tags a String
+    // intrinsic needs to walk either shape of a String.
     return tpl(z, xs).replaceAll("$T", String(zig_tag("True")))
       .replaceAll("$F", String(zig_tag("False")))
-      .replaceAll("$S", String(zig_tag("Sigma")));
+      .replaceAll("$S", String(zig_tag("Sigma")))
+      .replaceAll("$N", String(zig_tag("SNil")))
+      .replaceAll("$C", String(zig_tag("SCon")))
+      .replaceAll("$H", String(zig_tag("Chr")));
   }
   const loop = loop_of(k);
   if (loop.length > 0) {

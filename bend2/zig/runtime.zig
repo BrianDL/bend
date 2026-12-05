@@ -1014,6 +1014,175 @@ pub fn string_contains(s: []const u8, p: []const u8) bool {
     return false;
 }
 
+// String intrinsics
+// -----------------
+// `String.append`/`eq`/`length`/`contains` are `base.bend` defs the C and JS
+// lanes run (the JS lane natively, on its own string), and the Zig lane routes
+// to the four functions below instead. A `String` has TWO shapes here, so
+// every one of them walks both:
+//
+//   * a `.str` — a literal that did not desugar, a host edge, or a `show`
+//     result (`zig_str(u32_show(...))`);
+//   * the `SNil`/`SCon` chain the emitter builds for a computed `String`
+//     (`zig_ctrn`), whose heads are `Chr{u32}` Chars carrying CODEPOINTS.
+//
+// `s0`/`scon`/`chr` are the book's three constructor tags, which only the
+// emitter knows; it passes them in, exactly as it does for `io_bytes`.
+
+/// A cursor over a `String` Term, one Char at a time. `next` yields the
+/// codepoint at the cursor and advances one Char, or null at the end. A mixed
+/// chain — a `.str` hanging off a `SCon` tail, which `String.append` can leave
+/// behind — reads through too, because each step switches on the shape again.
+///
+/// A node that is neither shape ends the walk: a well-typed Bend program cannot
+/// hand a `String` intrinsic anything else, and the linear `String` defs in
+/// `base.bend` all end in `SNil`.
+const StrCur = struct {
+    cur: Term,
+    at: usize = 0,
+    s0: u32,
+    scon: u32,
+
+    fn next(self: *StrCur) ?u32 {
+        switch (self.cur) {
+            .str => |s| {
+                if (self.at >= s.len) return null;
+                // `char_len` always steps at least one byte, so an invalid
+                // lead byte or a truncated Char decodes to U+FFFD and the
+                // scan still terminates (the rule `string_contains` uses).
+                const n = char_len(s, self.at);
+                const end = @min(self.at + n, s.len);
+                const cp = std.unicode.utf8Decode(s[self.at..end]) catch 0xFFFD;
+                self.at = end;
+                return cp;
+            },
+            .ctr => |c| {
+                if (c.tag == self.s0) return null;
+                if (c.tag != self.scon or c.flds.len != 2) return null;
+                const cp = io_char(c.flds[0]) catch return null;
+                self.cur = c.flds[1];
+                self.at = 0;
+                return cp;
+            },
+            else => return null,
+        }
+    }
+};
+
+/// Add every Char of `t` to the `SNil`/`SCon` chain under construction:
+/// `first` is the chain's head (null while it is still empty) and `tail` is the
+/// field slice of the node built LAST, whose second field is the hole the
+/// caller fills with whatever follows.
+///
+/// The hole is written through `alloc`'s MUTABLE slice. The node was built by
+/// this call and no other Term can see it yet, and a live block is never
+/// recycled, so filling it after the walk is safe — and it means the walk
+/// needs no buffer of the whole String and no recursion over its length.
+///
+/// False is heap exhaustion: `alloc` has already latched it.
+fn str_push_all(t: Term, first: *?Term, tail: *?[]Term,
+    s0: u32, scon: u32, chr: u32) bool {
+    var cur = StrCur{ .cur = t, .s0 = s0, .scon = scon };
+    while (cur.next()) |cp| {
+        const flds = arena().alloc(2) catch return false;
+        flds[0] = zig_ctrn(chr, &.{.{ .u32 = cp }});
+        flds[1] = .{ .unit = {} };
+        const node = Term{ .ctr = .{ .tag = scon, .flds = flds } };
+        if (tail.*) |f| f[1] = node else first.* = node;
+        tail.* = flds;
+    }
+    return true;
+}
+
+/// `String.append`: `a`'s Chars followed by `b`'s — `base.bend`'s
+/// `SCon{h, String.append(t, b)}`, iteratively.
+///
+/// The answer is a CHAIN even when an operand is a `.str`, because the String
+/// defs that consume it `match` on it (`SCon{h, t}`) and a Zig match reads
+/// `.ctr.tag`; a `.str` tail would be unreadable there.
+///
+/// Ownership: `b` is MOVED into the answer (the caller's linear owner), so no
+/// `heap_retain` is needed. `a` is REBUILT rather than relinked — a `String`
+/// here can share cells with another one (a `String.drop` tail does), so
+/// writing through `a`'s spine would corrupt the other owner; the old spine is
+/// left to `zig_entry`'s reset, the documented second rule.
+pub fn string_append(a: Term, b: Term, s0: u32, scon: u32, chr: u32) Term {
+    var first: ?Term = null;
+    var tail: ?[]Term = null;
+    if (!str_push_all(a, &first, &tail, s0, scon, chr)) return .{ .unit = {} };
+    const end = switch (b) {
+        // a `.str` cannot be a chain's tail, so it is decoded into Chars too
+        .str => blk: {
+            if (!str_push_all(b, &first, &tail, s0, scon, chr)) {
+                return .{ .unit = {} };
+            }
+            break :blk zig_ctr_at(s0);
+        },
+        else => b,
+    };
+    if (tail) |f| {
+        f[1] = end;
+        return first.?;
+    }
+    // `append(SNil{}, b)` is `b` itself, as base.bend says.
+    return end;
+}
+
+/// `String.length`: the number of CHARS, as `RuntimeJs`'s
+/// `[...str_out($0)].length` counts them and as base.bend's cons count does —
+/// codepoints, not bytes.
+pub fn string_length(t: Term, s0: u32, scon: u32) Term {
+    var cur = StrCur{ .cur = t, .s0 = s0, .scon = scon };
+    var n: u64 = 0;
+    while (cur.next()) |_| n += 1;
+    return zig_natt(n);
+}
+
+/// `String.eq`: Char by Char, both shapes, `True`/`False` as the book's tags.
+pub fn string_eq(a: Term, b: Term, s0: u32, scon: u32,
+    comptime t_tag: u32, comptime f_tag: u32) Term {
+    var x = StrCur{ .cur = a, .s0 = s0, .scon = scon };
+    var y = StrCur{ .cur = b, .s0 = s0, .scon = scon };
+    while (true) {
+        const p = x.next();
+        const q = y.next();
+        if (p == null or q == null) {
+            return zig_bool(p == null and q == null, t_tag, f_tag);
+        }
+        if (p.? != q.?) return zig_bool(false, t_tag, f_tag);
+    }
+}
+
+/// `String.contains`: `p` occurs in `s` at a Char boundary. An empty `p`
+/// matches, and an empty `s` contains only an empty `p` — `base.bend`'s
+/// `String.is_empty(p)` and `RuntimeJs`'s `startsWith(p, 0)` agree on both.
+///
+/// The pattern cursor is a VALUE, so each start position gets a fresh copy of
+/// it and the text cursor advances one Char per attempt: no re-walk of `s`
+/// from its head, and no buffer.
+pub fn string_contains_term(s: Term, p: Term, s0: u32, scon: u32,
+    comptime t_tag: u32, comptime f_tag: u32) Term {
+    const pat = StrCur{ .cur = p, .s0 = s0, .scon = scon };
+    var at = StrCur{ .cur = s, .s0 = s0, .scon = scon };
+    while (true) {
+        var x = at;
+        var y = pat;
+        var same = true;
+        while (y.next()) |pc| {
+            const tc = x.next() orelse {
+                same = false;
+                break;
+            };
+            if (tc != pc) {
+                same = false;
+                break;
+            }
+        }
+        if (same) return zig_bool(true, t_tag, f_tag);
+        if (at.next() == null) return zig_bool(false, t_tag, f_tag);
+    }
+}
+
 // Array
 // =====
 
@@ -1664,6 +1833,143 @@ test "string_contains only starts at a Char boundary" {
     try testing.expect(!string_contains("abc", "abcd"));
     try testing.expect(string_contains("abc", "abc"));
     try testing.expect(!string_contains("", "a"));
+}
+
+// The four String intrinsic tests share the tags the io_bytes test uses: they
+// are the book's SNil/SCon/Chr and True/False constructor tags, which only the
+// emitter knows, so the runtime takes them as arguments.
+const str_s0: u32 = 25;
+const str_scon: u32 = 26;
+const str_chr: u32 = 24;
+const bool_t: u32 = 1;
+const bool_f: u32 = 2;
+
+/// The `SNil`/`SCon` chain the emitter builds for a computed String, from
+/// codepoints (a String's Chars are codepoints here, not UTF-8 bytes).
+fn chain_of(cps: []const u32) Term {
+    var acc = zig_ctr_at(str_s0);
+    var i = cps.len;
+    while (i > 0) {
+        i -= 1;
+        acc = zig_ctrn(str_scon, &.{
+            zig_ctrn(str_chr, &.{.{ .u32 = cps[i] }}),
+            acc,
+        });
+    }
+    return acc;
+}
+
+/// Is this term the `True`/`False` constructor?
+fn is_bool(t: Term, comptime tag: u32) bool {
+    return t == .ctr and t.ctr.tag == tag and t.ctr.flds.len == 0;
+}
+
+// The three intrinsic wrappers, so a test line says what it checks.
+fn str_eq(a: Term, b: Term) Term {
+    return string_eq(a, b, str_s0, str_scon, bool_t, bool_f);
+}
+
+fn str_has(s: Term, p: Term) Term {
+    return string_contains_term(s, p, str_s0, str_scon, bool_t, bool_f);
+}
+
+fn str_len(t: Term) Term {
+    return string_length(t, str_s0, str_scon);
+}
+
+test "string_length counts Chars in both String shapes" {
+    arena().reset();
+    // A `.str`: codepoints, not bytes — 4 Chars in 10 bytes.
+    const s = "aé€𝄞";
+    try testing.expectEqual(@as(usize, 10), s.len);
+    try testing.expectEqual(@as(u64, 4), str_len(.{ .str = s }).nat);
+    try testing.expectEqual(@as(u64, 0), str_len(.{ .str = "" }).nat);
+    // The chain the emitter builds: the same 4 Chars, one node each.
+    try testing.expectEqual(@as(u64, 4),
+        str_len(chain_of(&.{ 'a', 0xE9, 0x20AC, 0x1D11E })).nat);
+    // `SNil{}` is the empty String, and `length` is a Nat, not a u32.
+    const empty = str_len(chain_of(&.{}));
+    try testing.expectEqual(@as(u64, 0), empty.nat);
+    try testing.expect(empty == .nat);
+    arena().reset();
+}
+
+test "string_eq compares Chars across both String shapes" {
+    arena().reset();
+    // equal, differing, and different lengths (so a prefix is not equal)
+    try testing.expect(is_bool(str_eq(.{ .str = "abc" }, .{ .str = "abc" }), bool_t));
+    try testing.expect(is_bool(str_eq(.{ .str = "abc" }, .{ .str = "abd" }), bool_f));
+    try testing.expect(is_bool(str_eq(.{ .str = "ab" }, .{ .str = "abc" }), bool_f));
+    try testing.expect(is_bool(str_eq(.{ .str = "abc" }, .{ .str = "ab" }), bool_f));
+    // the empty cases: two empty Strings are equal, an empty one is not "a"
+    try testing.expect(is_bool(str_eq(.{ .str = "" }, chain_of(&.{})), bool_t));
+    try testing.expect(is_bool(str_eq(chain_of(&.{}), .{ .str = "a" }), bool_f));
+    // one of each shape, and a Char is a codepoint on both sides
+    try testing.expect(is_bool(
+        str_eq(chain_of(&.{ 0xE9, 0x1D11E }), .{ .str = "é𝄞" }), bool_t));
+    try testing.expect(is_bool(str_eq(chain_of(&.{ 0xE9 }), .{ .str = "e" }), bool_f));
+    arena().reset();
+}
+
+test "string_contains starts at a Char, and an empty pattern matches" {
+    arena().reset();
+    // a match at a Char boundary of a `.str`
+    try testing.expect(is_bool(str_has(.{ .str = "aé€𝄞z" }, .{ .str = "é€" }), bool_t));
+    try testing.expect(is_bool(str_has(.{ .str = "aé€𝄞z" }, .{ .str = "q" }), bool_f));
+    // the tail of a multi-byte Char is not a match start
+    try testing.expect(is_bool(str_has(.{ .str = "aé€𝄞z" }, .{ .str = "\xa9" }), bool_f));
+    // the empty pattern matches anywhere; an empty text has only that match
+    try testing.expect(is_bool(str_has(.{ .str = "" }, .{ .str = "" }), bool_t));
+    try testing.expect(is_bool(str_has(.{ .str = "" }, .{ .str = "a" }), bool_f));
+    try testing.expect(is_bool(str_has(.{ .str = "abc" }, .{ .str = "abcd" }), bool_f));
+    // a chain text with a `.str` pattern, and the other way round
+    const banana = chain_of(&.{ 'b', 'a', 'n', 'a', 'n', 'a' });
+    try testing.expect(is_bool(str_has(banana, .{ .str = "nan" }), bool_t));
+    try testing.expect(is_bool(str_has(banana, .{ .str = "zz" }), bool_f));
+    try testing.expect(is_bool(str_has(.{ .str = "banana" }, chain_of(&.{ 'a', 'n', 'a' })), bool_t));
+    try testing.expect(is_bool(str_has(chain_of(&.{ 0xE9 }), .{ .str = "é" }), bool_t));
+    arena().reset();
+}
+
+test "string_append answers with a chain, and decodes a str operand" {
+    arena().reset();
+    const chr = str_chr;
+    // two chains: "ab" ++ "cd"
+    sink_reset();
+    const abcd = string_append(chain_of(&.{ 'a', 'b' }), chain_of(&.{ 'c', 'd' }),
+        str_s0, str_scon, chr);
+    try io_bytes(&sink_write, abcd, str_s0, str_scon);
+    try testing.expectEqualStrings("abcd", sink_text());
+    try testing.expectEqual(@as(u64, 4), str_len(abcd).nat);
+    // The answer is a CHAIN, not a `.str`: base.bend's String defs `match` on
+    // it, and a match reads `.ctr.tag`.
+    try testing.expect(abcd == .ctr);
+    try testing.expectEqual(str_scon, abcd.ctr.tag);
+    // two `.str` operands are decoded into Chars, so the answer is a chain too
+    sink_reset();
+    const flat = string_append(.{ .str = "ab" }, .{ .str = "cd" },
+        str_s0, str_scon, chr);
+    try io_bytes(&sink_write, flat, str_s0, str_scon);
+    try testing.expectEqualStrings("abcd", sink_text());
+    try testing.expectEqual(str_scon, flat.ctr.tag);
+    // a `.str` on the RIGHT is a chain tail no match could read, so it is
+    // decoded as well; a chain on the right is shared, not copied
+    sink_reset();
+    const mixed = string_append(.{ .str = "a" }, chain_of(&.{ 0xE9 }),
+        str_s0, str_scon, chr);
+    try io_bytes(&sink_write, mixed, str_s0, str_scon);
+    try testing.expectEqualStrings("a\xc3\xa9", sink_text());
+    try testing.expectEqual(@as(u64, 2), str_len(mixed).nat);
+    // `append(SNil{}, b)` is `b` itself, as base.bend's def says
+    const b = chain_of(&.{'x'});
+    const same = string_append(chain_of(&.{}), b, str_s0, str_scon, chr);
+    try testing.expectEqual(b.ctr.flds.ptr, same.ctr.flds.ptr);
+    // `append(a, SNil{})` ends the chain in the rodata SNil node
+    const tail = string_append(chain_of(&.{'x'}), chain_of(&.{}),
+        str_s0, str_scon, chr);
+    try testing.expectEqual(str_s0, tail.ctr.flds[1].ctr.tag);
+    try testing.expectEqual(@as(u64, 1), str_len(tail).nat);
+    arena().reset();
 }
 
 test "array_len stops at 31 - lgs" {
