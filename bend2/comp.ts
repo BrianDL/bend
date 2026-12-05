@@ -307,6 +307,14 @@ Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
   to_u32: `zig_u32t(f32_to_u32(zig_f32($0)))`,
   from_nat: `zig_f32t(@floatFromInt(zig_nat($0)))`,
   show: `zig_str(f32_show(zig_buf(), zig_f32($0)))`,
+  // `F32.read` answers a `Maybe`, so the emitter passes the book's `Some`/
+  // `None` tags (`$M`/`$O`) the way it passes `$T`/`$F` for a Bool; the runtime
+  // parses either shape of a `String` and rounds the text to f32 in one step.
+  read: `f32_read_term($0, $N, $C, $M, $O)`,
+  // C's `fmod`/JS's `%`: the sign of the DIVIDEND, not a floor-mod.
+  mod: `zig_f32t(f32_mod(zig_f32($0), zig_f32($1)))`,
+  // IEEE `pow`: `0^0 = 1`, `1^y = 1`, `(-1)^inf = 1`.
+  pow: `zig_f32t(f32_pow(zig_f32($0), zig_f32($1)))`,
 }).map(([k, z]) => ["F32." + k, { ...OPERATIONS["F32." + k], ZIG: z }])));
 Object.assign(OPERATIONS, {
   "U32.to_f32": { ...OPERATIONS["U32.to_f32"],
@@ -320,14 +328,25 @@ Object.assign(OPERATIONS, {
 Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
   add: "nat_add($0, $1)",
   mul: "nat_mul($0, $1)",
+  // `Nat.double` is `nat_chk($0 + $0)` in both other lanes: one exact 48-bit
+  // addition, never an f64 one.
+  double: "nat_double($0)",
   sub: `zig_natt(if (zig_nat($0) < zig_nat($1)) 0`
     + ` else zig_nat($0) - zig_nat($1))`,
   min: "zig_natt(@min(zig_nat($0), zig_nat($1)))",
   max: "zig_natt(@max(zig_nat($0), zig_nat($1)))",
   is_lt: "zig_bool(zig_nat($0) < zig_nat($1), $T, $F)",
+  // A `Cmp` is the three zero-field constructors `LT`/`EQ`/`GT`, so the
+  // emitter passes their tags ($L/$E/$G) and the runtime compares the full
+  // 48-bit Nats — `2^48 - 2` and `2^48 - 1` stay distinct.
+  cmp: "nat_cmp_term($0, $1, $L, $E, $G)",
   divmod: "nat_divmod_term($S, $0, $1)",
 }).map(([k, z]) => ["Nat." + k, { ...OPERATIONS["Nat." + k], ZIG: z }])));
 Object.assign(OPERATIONS, {
+  // `U32.cmp` is the same three constructors on the UNSIGNED 32-bit value, so
+  // `4294967295 > 0`; a signed comparison would answer LT there.
+  "U32.cmp": { ...OPERATIONS["U32.cmp"],
+    ZIG: "u32_cmp_term($0, $1, $L, $E, $G)" },
   // `31 - clz(x | 1)`, the C lane's formula: log2 of zero is 0, not a trap.
   "U32.log2": { ...OPERATIONS["U32.log2"],
     ZIG: "zig_u32t(31 - @as(u32, @clz(zig_u32($0) | 1)))" },
@@ -3617,13 +3636,21 @@ function zig_call(sc: Scope, k: Name, args: HTerm[]): string {
       return die(`the zig target does not handle the intrinsic ${k} yet`);
     }
     // `$N`/`$C`/`$H` are `SNil`/`SCon`/`Chr`, the three tags a String
-    // intrinsic needs to walk either shape of a String.
+    // intrinsic needs to walk either shape of a String. `$L`/`$E`/`$G` are the
+    // three `Cmp` constructors and `$M`/`$O` are `Some`/`None`, the two a
+    // `Maybe` needs: a `Cmp` and a `Maybe` are ordinary ADTs here, so an
+    // intrinsic that answers one has to build a `.ctr` with the book's tag.
     return tpl(z, xs).replaceAll("$T", String(zig_tag("True")))
       .replaceAll("$F", String(zig_tag("False")))
       .replaceAll("$S", String(zig_tag("Sigma")))
       .replaceAll("$N", String(zig_tag("SNil")))
       .replaceAll("$C", String(zig_tag("SCon")))
-      .replaceAll("$H", String(zig_tag("Chr")));
+      .replaceAll("$H", String(zig_tag("Chr")))
+      .replaceAll("$L", String(zig_tag("LT")))
+      .replaceAll("$E", String(zig_tag("EQ")))
+      .replaceAll("$G", String(zig_tag("GT")))
+      .replaceAll("$M", String(zig_tag("Some")))
+      .replaceAll("$O", String(zig_tag("None")));
   }
   const loop = loop_of(k);
   if (loop.length > 0) {
