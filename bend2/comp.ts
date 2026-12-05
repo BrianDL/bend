@@ -3507,6 +3507,18 @@ function zig_lam(sc: Scope, x: Of<"Lam">, ty0: HTerm | null): string {
   return `zig_clo_env(${F}, &.{${caps.map(([, n]) => n).join(", ")}})`;
 }
 
+// zig_word reads the 32-bit word out of the one field of a `U32` or `F32`
+// constructor: the field is a `Word(32n)`, which this lane holds as a `u32`, so
+// the word IS the term. `zig_u32` is the runtime's own reader for it, so the
+// emitted text does not depend on the `Term` layout. Answers null when the
+// constructor is not the one-field wrapper, which leaves the caller to the
+// ordinary `zig_ctrn` path.
+function zig_word(sc: Scope, x: Of<"Ctr">): string | null {
+  const f = ctr_flds(x);
+  return f.length === 1
+    ? `zig_u32(${zig_nest(zig_expr(sc, f[0]), 4)})` : null;
+}
+
 // zig_expr walks the checked term graph and prints a Zig expression. There is
 // no stack layout here: every value is a Term, so a let is a block and a call
 // is a call. Anything outside this slice dies by name instead of emitting
@@ -3572,16 +3584,20 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
       return die("the zig target does not handle a partial application yet");
     }
     case "Ctr": {
-      if (x.k === "U32") {
-        const u = Bend.u32_from_term(x, "U32");
-        if (u !== null) {
-          return `Term{ .u32 = ${u} }`;
-        }
-      }
-      if (x.k === "F32") {
-        const u = Bend.u32_from_term(x, "F32");
-        if (u !== null) {
-          return `Term{ .f32 = f32_from_bits(${u}) }`;
+      // A wrapper whose 32-bit field is not a literal chain — `U32{w}` with `w`
+      // the word a match bound. This lane holds a word as a `u32`, not as a
+      // `WCon` chain (runtime.zig: `word_to_u32`/`u32_to_word` are deliberately
+      // absent), so the constructor IS the scalar: `Term{ .u32 = w }`, the same
+      // shape a U32 literal takes, never a heap node. `zig_ctrn(U32, &.{w})`
+      // built a `.ctr` that `U32.show` then read `.u32` off — the tag — which is
+      // the row of fives #78 started from.
+      if (x.k === "U32" || x.k === "F32") {
+        const f32 = x.k === "F32";
+        const u = Bend.u32_from_term(x, f32 ? "F32" : "U32");
+        const w = u !== null ? String(u) : zig_word(sc, x);
+        if (w !== null) {
+          return f32 ? `Term{ .f32 = f32_from_bits(${w}) }`
+            : `Term{ .u32 = ${w} }`;
         }
       }
       if (x.k === "Nat" || x.k === "Succ" || x.k === "Zero") {
@@ -3896,8 +3912,17 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
     const chain = rows.map(([h, bits, val, flds]) => {
       const cond = bits >= 32 ? `${word} == ${val}`
         : bits > 0 ? `(${word} & ${2 ** bits - 1}) == ${val}` : null;
+      // A row's field is what the arm's binder is applied to. A Nat row hands
+      // out the scrutinee less its level; a U32 or F32 row hands out the WORD,
+      // because this lane holds a word as a `u32` and has no `WCon` chain to
+      // hand out (runtime.zig: `word_to_u32`/`u32_to_word` are deliberately
+      // absent). A literal row binds nothing, so `flds` is 0 there and the
+      // slice is empty either way. Passing no field for a U32/F32 row left the
+      // arm's binder unapplied, so `U32{w}` was emitted as a CLOSURE and
+      // `U32.show` read `.u32` off it (#78).
       const fs = adt.k === "Nat"
-        ? [`Term{ .nat = ${word} - ${val} }`].slice(0, flds) : [];
+        ? [`Term{ .nat = ${word} - ${val} }`].slice(0, flds)
+        : [`Term{ .u32 = ${word} }`].slice(0, flds);
       return [cond, arm(h, fs, () => fs.map((f) => `_ = ${f};`))]
         as [string | null, string];
     });
