@@ -13,13 +13,25 @@
 //     extern "env" fn io_write(ptr: [*]const u8, len: usize) void;
 //     extern "env" fn io_random_u32() u32;
 //
-// Only the imports a module actually uses are declared in its import section,
-// so the object below supplies all four and the unused ones are ignored.
+// The two tier-2 effects that need a host but no operating system are the same
+// shape, and are declared in `bend2/zig/runtime.zig` rather than in the
+// emitter's prelude (`IO.now` needs a clock and `IO.args` needs argv, and
+// `wasm32-freestanding` has neither):
+//
+//     extern "env" fn io_now_ms() u64;
+//     extern "env" fn io_args_blob(buf: [*]u8, cap: usize) usize;
+//
+// Neither is wired into the emitter's `ZIG_EFF` table yet, so no module that
+// runs today imports them. Only the imports a module actually uses are
+// declared in its import section, so the object below supplies all six and the
+// unused ones are ignored — which is what lets these two land before the
+// emitter knows about them.
 //
 // Usage:
 //   node tools/run_zig_wasm.mjs <file.wasm> --expect <text>
 //   node tools/run_zig_wasm.mjs <file.wasm> --expect-file <path>
 //   node tools/run_zig_wasm.mjs <file.wasm>            # just run, print
+//   node tools/run_zig_wasm.mjs <file.wasm> -- a b      # IO.args: prog, a, b
 //
 // The captured stdout is written to this process's stdout so the caller can
 // diff it; diagnostics go to stderr. Exit status is 1 when the captured output
@@ -40,9 +52,14 @@ if (!wasmPath) {
 
 let expect;
 let expectGiven = false;
+// Arguments after `--` are the program's own: they become `IO.args`'s tail.
+let extra = [];
 for (let i = 1; i < args.length; i += 1) {
   const a = args[i];
-  if (a === "--expect") {
+  if (a === "--") {
+    extra = args.slice(i + 1);
+    break;
+  } else if (a === "--expect") {
     expect = args[i + 1];
     if (expect === undefined) usage("--expect needs a value");
     expectGiven = true;
@@ -59,6 +76,12 @@ for (let i = 1; i < args.length; i += 1) {
 }
 
 const bytes = readFileSync(wasmPath);
+
+// `IO.args`'s value, built once: the module as invoked, then any argument the
+// caller passed after `--`, NUL-separated with no trailing NUL. The harness
+// passes none, so this is the program alone, which is what `tests/io/args.bend`
+// expects (`True 0`).
+const argBlob = new TextEncoder().encode([wasmPath, ...extra].join("\u0000"));
 
 // The three output effects each keep their own stream so a mismatch can say
 // which one it came from; `--expect` is compared against stdout alone, the way
@@ -99,6 +122,28 @@ const importObject = {
       seed ^= seed << 5;
       seed >>>= 0;
       return seed === 0 ? 0x1 : seed;
+    },
+    // `IO.now`: a monotonic clock in milliseconds. A freestanding module has no
+    // clock, so the host is one. The answer is an `i64` on the wire, which a JS
+    // import must return as a BigInt; `performance.now()` is monotonic and
+    // fractional, and flooring it is what the JS lane's `io_now` does.
+    io_now_ms() {
+      const now = globalThis.performance?.now;
+      const ms = now === undefined ? Date.now() : now.call(performance);
+      return BigInt(Math.floor(ms));
+    },
+    // `IO.args`: the program's arguments as `argv[0]\0argv[1]\0…`, written
+    // into the module's own memory. `cap` is honoured, and the return is the
+    // blob's TOTAL length, so a call with `cap` 0 reports the size and the
+    // runtime allocates exactly once before asking again. `argv[0]` is the
+    // module as invoked, which is the C lane's `io_argv[0]` and the JS lane's
+    // `cli_args[0]`; anything after `--` follows it in order.
+    io_args_blob(ptr, cap) {
+      const room = cap >>> 0;
+      const n = Math.min(argBlob.length, room);
+      if (n > 0) new Uint8Array(memory.buffer, ptr >>> 0, n).set(
+        argBlob.subarray(0, n));
+      return argBlob.length;
     },
   },
 };
