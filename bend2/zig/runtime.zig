@@ -55,6 +55,11 @@
 
 const std = @import("std");
 
+/// `os.tag` decides whether a fail-stop can write its text (see "Panic" below):
+/// a freestanding module has no writer of its own, so the host's stderr lane is
+/// the only place a message can go.
+const builtin = @import("builtin");
+
 /// The largest Nat: 2^48 - 1, the largest immediate the runtime holds.
 pub const NAT_MAX: u64 = 281474976710655;
 
@@ -186,19 +191,84 @@ pub fn run_loop(first: Step) Step {
 /// The `Term` a step settles on. A fail-stop has no term to hand back, so it
 /// panics with the text `RuntimeJs` would have thrown; `.tail` cannot survive
 /// `run_loop`.
+///
+/// The `.tail` arm is a NAMED panic, not `unreachable` (#66). `run_loop` cannot
+/// return one — it loops on `.tail` until a value or a fail-stop — so reaching
+/// here means `run_loop` itself was changed or a `Step` was built by hand. An
+/// `unreachable` here would be a trap with no text, which cannot be told apart
+/// from a genuine bug in the emitted program; the text can.
+pub const ERR_TAIL_ESCAPED: []const u8 =
+    "bend: a Step.tail survived run_loop (the trampoline did not follow it)";
+
 pub fn run_val(first: Step) Term {
     return switch (run_loop(first)) {
         .value => |v| v,
         .fail => |m| @panic(m),
-        .tail => unreachable,
+        .tail => @panic(ERR_TAIL_ESCAPED),
     };
 }
 
+/// A `Term` that is not a closure, applied as one.
+///
+/// This is the shape behind `bend: runtime fail-stop`-class traps that named
+/// nothing (#66): the emitter runs a tier-1 effect EAGERLY, so `IO.print`
+/// answers `Term{ .unit = {} }`, and `base.bend`'s `IO.bind` then applies that
+/// `Unit` as the `IO` it was supposed to be. Reading `.clo` off a `.unit` term
+/// yields a garbage code pointer, and the call through it is a wasm trap with
+/// no message at all — indistinguishable from a bug in the emitted code.
+/// Naming it here turns the garbage call into a `.fail` that `run_val` panics
+/// with, so the module carries the reason even though a freestanding panic has
+/// no writer (see "Panic" below).
+pub const ERR_NOT_CLO: []const u8 =
+    "bend: applied a value that is not a function (an eager effect answered Unit where its IO continuation was expected)";
+
 /// Applying a `Term` that holds a closure: the environment comes out of the
 /// `Term`, so the emitter never has to name `Clo` or reach inside the union.
+///
+/// A `Term` in any other arm is a fail-stop, never a tail built from a
+/// nonexistent function pointer.
 pub fn run_clo(f: Term, x: Term) Step {
-    return run_tail(f.clo, x);
+    return switch (f) {
+        .clo => |c| run_tail(c, x),
+        else => .{ .fail = ERR_NOT_CLO },
+    };
 }
+
+// Panic
+// =====
+
+/// `std.debug.defaultPanic` is `@trap()` on `wasm32-freestanding`: it never
+/// writes `msg`. Every named fail-stop in this file — `ERR_HEAP`,
+/// `ERR_ENTRY_VALUE`, `err_text(e)`, `ERR_NOT_CLO` — therefore reached the host
+/// as a bare `RuntimeError: unreachable`, which is exactly the "panic with no
+/// text" #66 is about. The text is the whole point of naming a failure, so it
+/// is written to the host's stderr lane before the trap.
+///
+/// `env.io_print_err` is reached through `@extern` rather than a top-level
+/// `extern "env" fn io_print_err`, because the emitter's prelude already
+/// declares that name in the same file (a second declaration is a duplicate)
+/// and because this file must still link as a native `zig test` root, where
+/// `std.debug.defaultPanic` does have a writer.
+var panic_nl: [1]u8 = .{'\n'};
+
+fn panic_with_text(msg: []const u8, first_trace_addr: ?usize) noreturn {
+    if (comptime builtin.os.tag == .freestanding) {
+        const host_err = @extern(*const fn ([*]const u8, usize) callconv(.c) void, .{
+            .name = "io_print_err",
+            .library_name = "env",
+        });
+        host_err(msg.ptr, msg.len);
+        host_err(&panic_nl, 1);
+        @trap();
+    } else {
+        std.debug.defaultPanic(msg, first_trace_addr);
+    }
+}
+
+/// The root panic handler. The runtime is inlined into every emitted module,
+/// so `@panic` in the runtime, in the emitter's prelude and in the emitted
+/// program all land here: a named fail-stop says its name.
+pub const panic = std.debug.FullPanic(panic_with_text);
 
 // Memory
 // ======
@@ -2267,6 +2337,48 @@ test "run_loop turns a closure error into a fail-stop" {
         .fail => |why| try testing.expectEqualStrings(ERR_NAT_MAX, why),
         else => return error.TestUnexpectedResult,
     }
+}
+
+// #66's shape: an eager tier-1 effect answers `Unit` where `base.bend`'s
+// `IO.bind` applies it as the `IO` it should have been. Before this check,
+// `run_clo` read `.clo` off the `.unit` term, built a `.tail` around the
+// garbage code pointer and `run_loop` called it — a wasm trap with no text.
+// A native build segfaults on that call; the point of the check is that this
+// test can run at all.
+test "applying a value that is not a closure is a named fail-stop" {
+    const not_clo = [_]Term{
+        .{ .unit = {} },
+        .{ .nat = 7 },
+        .{ .u32 = 3 },
+        .{ .str = "x" },
+        zig_ctrn(52, &.{.{ .u32 = 1 }}),
+    };
+    for (not_clo) |t| {
+        const out = run_loop(run_clo(t, .{ .unit = {} }));
+        switch (out) {
+            .fail => |why| try testing.expectEqualStrings(ERR_NOT_CLO, why),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    // ... and a real closure still becomes a tail step the loop follows.
+    chain_box = .{ .limit = 1 };
+    switch (run_loop(run_clo(.{ .clo = chain_clo }, .{ .nat = 7 }))) {
+        .value => |v| try testing.expectEqual(@as(u64, 7), v.nat),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "a fail-stop's text is what the panic handler is handed" {
+    // `panic_with_text` is the root panic handler (see "Panic" above); a
+    // freestanding module writes `msg` to `env.io_print_err` and then traps,
+    // so the text exists in the module instead of being dropped by
+    // `std.debug.defaultPanic`'s `@trap()`. Natively it defers to the default
+    // handler, which is why this test asserts on the text it is given rather
+    // than on a write.
+    try testing.expect(ERR_NOT_CLO.len > 0);
+    try testing.expect(ERR_TAIL_ESCAPED.len > 0);
+    try testing.expect(std.mem.startsWith(u8, ERR_NOT_CLO, "bend: "));
+    try testing.expect(std.mem.startsWith(u8, ERR_TAIL_ESCAPED, "bend: "));
 }
 
 test "run_loop survives 1,000,000 consecutive tail steps" {
