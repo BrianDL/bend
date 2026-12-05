@@ -3489,7 +3489,14 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
         if (m.args.length === fun_of(m.t.k).live.length) {
           // `Array.new` needs the words-per-element count, which only the
           // type knows; js_expr appends the same literal for the same reason.
-          const it = intr_of(m.t.k)!;
+          // `intr_of` answers undefined when this lane has no `ZIG` text for
+          // the op; reading `.C` off that undefined was the #52 crash. Name
+          // the refusal instead, and read `.C` only once there is an entry.
+          const it = intr_of(m.t.k);
+          if (it === undefined) {
+            return die(`the zig target does not handle the intrinsic`
+              + ` ${m.t.k} yet`);
+          }
           return zig_call(sc, m.t.k, it.C === null ? [...m.args,
             Bend.Lit("U32", lay_arr(lay_el(m.all[0])).lgs)] : m.args);
         }
