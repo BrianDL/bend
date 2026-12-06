@@ -2,12 +2,12 @@
 // The record pins, measured on this machine: bench/runtime/_pin_/<hw>.txt and
 // bench/checker/_pin_/<hw>.txt (hw from the CPU's brand string, so apple_m4_max
 // on the MacBook), raw seconds that gen_charts.ts draws and the landing page
-// and the film quote. The gate pins on the minis are gates/perf.ts --pin; this
+// and the film quote. The gate pins on the minis are the gate's perf --pin; this
 // script writes nothing it did not measure in the same run, and every Bend run
 // must print the output the gate pins hold. Every timed cell runs alone on a
 // quiet machine; only the builds run pooled, one per performance core. A
-// runtime row: the Bend binary built as the gate builds it (the cc lines of
-// gates/perf.ts) in each of its three modes, one warm run then the timed one
+// runtime row: the Bend binary built as the gate builds it (the cc lines in
+// Constants below) in each of its three modes, one warm run then the timed one
 // under /usr/bin/time -l (a fresh binary's first GPU run compiles its shader);
 // then the twins, warm then timed: main.c under the same cc line (an f32 sum is
 // not checked: -O3 fuses a*b+c), main.ts under bun and node (the faster),
@@ -23,10 +23,28 @@ import * as child from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { BUILD, CC, FLAGS, MEMORY, MODES } from "../../gates/perf.ts";
 
 // Constants
 // =========
+
+// The build and run lines the gate used to hold, kept here verbatim now that
+// the gate lives outside the repository.
+const MODES = ["SEQ-CPU", "PAR-CPU", "PAR-GPU"];
+
+const CC = "cc -std=c11 -O3";
+
+const BUILD = [CC + " main.c -lpthread", CC + " main.c -lpthread",
+  CC + " -DBEND_METAL=1 -x objective-c -fobjc-arc main.c -lpthread"
+  + " -framework Metal -framework Foundation"];
+
+const FLAGS = ["+RTS --threads 1 --gpu off",
+  "+RTS --threads $nt --gpu off", "+RTS --gpu $gm"];
+
+const MEMORY: Record<string, string> = {
+  "tree-bitonic": "768MB", gameoflife: "512MB", kmeans: "768MB",
+  mandelbrot: "512MB", merkle: "768MB", nbody: "768MB",
+  queens: "512MB", raytrace: "512MB", symreg: "512MB", terrain: "1GB",
+};
 
 const ROOT = path.join(import.meta.dirname, "..", "..");
 
