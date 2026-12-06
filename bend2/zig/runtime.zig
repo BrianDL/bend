@@ -1448,6 +1448,16 @@ pub fn array_index(i: usize, len: usize) usize {
 
 /// `Array.new(d, v, lgs)`: `2^d` elements, every one `v`. `d + lgs` past
 /// `ARRAY_DEPTH_MAX` is the depth fail-stop, not a wrap.
+///
+/// Every cell gets its OWN owner of `v` (`heap_retain`), because a cell is a
+/// place that outlives the expression that filled it: `Array.get` hands the
+/// cell out, the `Sigma` block it lands in takes that owner, and the pair's
+/// release gives it back. With ONE shared owner for `len` cells the first
+/// release dropped the block under every sibling (#98) — an array of records
+/// then read recycled cells. The incoming owner of `v` is not consumed, so an
+/// array of heap values leaks one owner per `Array.new`; that leak is the
+/// documented, entry-reset-reclaimed kind, and it is the price of each cell
+/// being releasable on its own.
 pub fn array_new(d: Term, v: Term, lgs: Term) Term {
     const l = zig_u32(lgs);
     if (d.nat > ARRAY_DEPTH_MAX or l > ARRAY_DEPTH_MAX) {
@@ -1459,7 +1469,10 @@ pub fn array_new(d: Term, v: Term, lgs: Term) Term {
         return .{ .unit = {} };
     };
     const b = arena().alloc(len) catch return .{ .unit = {} };
-    for (b) |*c| c.* = v;
+    for (b) |*c| {
+        heap_retain(v);
+        c.* = v;
+    }
     return .{ .arr = b };
 }
 
@@ -1611,12 +1624,17 @@ pub fn array_leaf_item(a: Term) Term {
 /// half to point at, so one is copied out — `slice`, exactly as the JS lane and
 /// the C lane's `blk_half` do, and a write to the copy is invisible through the
 /// parent until the arm rebuilds an `ANode` from it.
+///
+/// The copy is a bulk fill like `array_new`/`array_clone`, so each copied cell
+/// takes its own owner: the half and the parent both hold the element, and
+/// either may be released first.
 fn array_half(a: Term, hi: bool) Term {
     switch (a) {
         .arr => |s| {
             const half = s.len >> 1;
             const b = arena().alloc(half) catch return .{ .unit = {} };
             @memcpy(b, s[if (hi) half else 0 ..][0..half]);
+            for (b) |c| heap_retain(c);
             return .{ .arr = b };
         },
         .ctr => |c| {
@@ -1649,14 +1667,17 @@ pub fn array_swap(a: Term, i: Term, v: Term, comptime tag: u32) Term {
 /// JS lane's `slice()` do the same. A value that is not a flat array has no
 /// cells to copy, so it comes back beside itself.
 ///
-/// The cells are copied as VALUES, like `array_new` fills them: an Array's
-/// block owns only its slice (`Heap.release` is flat), so no element needs a
-/// retain of its own.
+/// The cells are copied as VALUES, like `array_new` fills them, and each
+/// copied cell takes its own owner with `heap_retain` — the copy is a second
+/// place holding the same element, so the two cells must be releasable
+/// independently. (The Array block itself owns only its slice: `Heap.release`
+/// is flat and never walks the cells.)
 pub fn array_clone(a: Term, comptime tag: u32) Term {
     switch (a) {
         .arr => |s| {
             const b = arena().alloc(s.len) catch return .{ .unit = {} };
             @memcpy(b, s);
+            for (b) |c| heap_retain(c);
             return array_pair(tag, a, .{ .arr = b });
         },
         else => {
@@ -2642,6 +2663,27 @@ test "array_clone copies the cells, so a write through one is unseen" {
     _ = array_set(copy, .{ .u32 = 0 }, .{ .u32 = 9 });
     try testing.expectEqual(@as(u32, 1), cell(orig, 0));
     try testing.expectEqual(@as(u32, 9), cell(copy, 0));
+    arena().reset();
+}
+
+test "array_new gives each cell its own owner, so a sibling release cannot free it (#98)" {
+    arena().reset();
+    const rec = zig_ctrn(PAIR, &.{ Term{ .u32 = 3 }, Term{ .u32 = 4 } });
+    const a = array_new(.{ .nat = 1 }, rec, .{ .u32 = 0 });
+    try testing.expectEqual(@as(usize, 2), a.arr.len);
+    // The two cells alias ONE block, and each cell holds an owner of it.
+    try testing.expectEqual(a.arr[0].ctr.flds.ptr, a.arr[1].ctr.flds.ptr);
+    // Handing cell 0 out and releasing it — what a `Sigma` pair does when its
+    // arm is spent — must leave the sibling whole. With a single shared owner
+    // the block died here, which is the #98 read of recycled cells.
+    const got = array_read(a, .{ .u32 = 0 });
+    heap_release(got);
+    try testing.expectEqual(@as(u32, 3), array_read(a, .{ .u32 = 1 }).ctr.flds[0].u32);
+    // A write through one cell is not visible through the other: the write
+    // replaces the CELL, it does not mutate the block the cells share.
+    _ = array_set(a, .{ .u32 = 1 }, zig_ctrn(PAIR, &.{ Term{ .u32 = 9 }, Term{ .u32 = 8 } }));
+    try testing.expectEqual(@as(u32, 3), array_read(a, .{ .u32 = 0 }).ctr.flds[0].u32);
+    try testing.expectEqual(@as(u32, 9), array_read(a, .{ .u32 = 1 }).ctr.flds[0].u32);
     arena().reset();
 }
 
