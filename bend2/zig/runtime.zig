@@ -37,9 +37,13 @@
 //!   * `run_clo` — it wraps a JS function in an arrow so a self-jump does not
 //!     re-enter the wrapper (`f.j`). `Clo` is already a bare function pointer
 //!     plus an env, so no wrapper exists and `run_tail` needs no `f.j` check.
-//!   * the printing effects, `cli` and `io_sys` — `io_print`, `io_print_err`,
-//!     `io_write` and `io_random_u32` are host imports the emitter declares
-//!     (`ZIG_EFF_PRELUDE`), and the file, socket, process and thread effects
+//!   * the printing effects, `cli` and `io_sys` — `io_print` is no longer an
+//!     import: `bend2/effs/print.zig` is concatenated into the module by the
+//!     emitter's prelude (see `zig_eff_prelude()`), the way the C lane
+//!     concatenates `effs/print.c`, so a native build needs no host file for
+//!     it. `io_print_err`, `io_write` and `io_random_u32` are still host
+//!     imports the emitter declares (`ZIG_EFF_PRELUDE`), and the file, socket,
+//!     process and thread effects
 //!     need an operating system this target does not have. The two tier-2
 //!     effects that need a host but no OS — `IO.now` and `IO.args` — are
 //!     host imports HERE, unwired; see "Tier-2 effects" below.
@@ -54,6 +58,11 @@
 //! `codePointAt`-based width and is what the issue specifies.
 
 const std = @import("std");
+
+/// `os.tag` decides whether a fail-stop can write its text (see "Panic" below):
+/// a freestanding module has no writer of its own, so the host's stderr lane is
+/// the only place a message can go.
+const builtin = @import("builtin");
 
 /// The largest Nat: 2^48 - 1, the largest immediate the runtime holds.
 pub const NAT_MAX: u64 = 281474976710655;
@@ -186,19 +195,102 @@ pub fn run_loop(first: Step) Step {
 /// The `Term` a step settles on. A fail-stop has no term to hand back, so it
 /// panics with the text `RuntimeJs` would have thrown; `.tail` cannot survive
 /// `run_loop`.
+///
+/// The `.tail` arm is a NAMED panic, not `unreachable` (#66). `run_loop` cannot
+/// return one — it loops on `.tail` until a value or a fail-stop — so reaching
+/// here means `run_loop` itself was changed or a `Step` was built by hand. An
+/// `unreachable` here would be a trap with no text, which cannot be told apart
+/// from a genuine bug in the emitted program; the text can.
+pub const ERR_TAIL_ESCAPED: []const u8 =
+    "bend: a Step.tail survived run_loop (the trampoline did not follow it)";
+
 pub fn run_val(first: Step) Term {
     return switch (run_loop(first)) {
         .value => |v| v,
         .fail => |m| @panic(m),
-        .tail => unreachable,
+        .tail => @panic(ERR_TAIL_ESCAPED),
     };
 }
 
+/// A `Term` that is not a closure, applied as one — with no continuation on
+/// the other side to hand its value to.
+///
+/// This is the shape behind `bend: runtime fail-stop`-class traps that named
+/// nothing (#66): the emitter runs a tier-1 effect EAGERLY, so `IO.print`
+/// answers `Term{ .unit = {} }`, and `base.bend`'s `IO.bind` then applies that
+/// `Unit` as the `IO` it was supposed to be. Reading `.clo` off a `.unit` term
+/// yields a garbage code pointer, and the call through it is a wasm trap with
+/// no message at all — indistinguishable from a bug in the emitted code.
+/// Naming it here turns the garbage call into a `.fail` that `run_val` panics
+/// with, so the module carries the reason even though a freestanding panic has
+/// no writer (see "Panic" below).
+///
+/// The case this names is now the NARROW one: neither side of the application
+/// is a closure. An eager effect applied to its continuation is not an error
+/// any more — see `run_clo` — so a test that used to die here on a `do` block
+/// either runs or fails for a reason that names something else.
+pub const ERR_NOT_CLO: []const u8 =
+    "bend: applied a value that is not a function and had no continuation to hand it to";
+
 /// Applying a `Term` that holds a closure: the environment comes out of the
 /// `Term`, so the emitter never has to name `Clo` or reach inside the union.
+///
+/// A `Term` in any other arm is not a tail built from a nonexistent function
+/// pointer. When the OTHER side is a closure, the application is the one
+/// `base.bend`'s `IO.bind` writes: `m(kont)` where `kont = x => f(x)(k)`.
+/// `m` is a tier-1 effect that already RAN, so it answers the value its lazy
+/// twin would have passed to `kont`; handing that value to `kont` is exactly
+/// the composition `IO.bind`/`IO.pure` describe, and it is what makes a `do`
+/// block of eager effects sequence instead of failing on the first bind.
+/// Nothing is called as code that was not one: `x` must be the closure.
+///
+/// With no closure on either side there is no value and no continuation, and
+/// that is a named fail-stop (`ERR_NOT_CLO`), never a garbage call.
 pub fn run_clo(f: Term, x: Term) Step {
-    return run_tail(f.clo, x);
+    return switch (f) {
+        .clo => |c| run_tail(c, x),
+        else => switch (x) {
+            .clo => |c| run_tail(c, f),
+            else => .{ .fail = ERR_NOT_CLO },
+        },
+    };
 }
+
+// Panic
+// =====
+
+/// `std.debug.defaultPanic` is `@trap()` on `wasm32-freestanding`: it never
+/// writes `msg`. Every named fail-stop in this file — `ERR_HEAP`,
+/// `ERR_ENTRY_VALUE`, `err_text(e)`, `ERR_NOT_CLO` — therefore reached the host
+/// as a bare `RuntimeError: unreachable`, which is exactly the "panic with no
+/// text" #66 is about. The text is the whole point of naming a failure, so it
+/// is written to the host's stderr lane before the trap.
+///
+/// `env.io_print_err` is reached through `@extern` rather than a top-level
+/// `extern "env" fn io_print_err`, because the emitter's prelude already
+/// declares that name in the same file (a second declaration is a duplicate)
+/// and because this file must still link as a native `zig test` root, where
+/// `std.debug.defaultPanic` does have a writer.
+var panic_nl: [1]u8 = .{'\n'};
+
+fn panic_with_text(msg: []const u8, first_trace_addr: ?usize) noreturn {
+    if (comptime builtin.os.tag == .freestanding) {
+        const host_err = @extern(*const fn ([*]const u8, usize) callconv(.c) void, .{
+            .name = "io_print_err",
+            .library_name = "env",
+        });
+        host_err(msg.ptr, msg.len);
+        host_err(&panic_nl, 1);
+        @trap();
+    } else {
+        std.debug.defaultPanic(msg, first_trace_addr);
+    }
+}
+
+/// The root panic handler. The runtime is inlined into every emitted module,
+/// so `@panic` in the runtime, in the emitter's prelude and in the emitted
+/// program all land here: a named fail-stop says its name.
+pub const panic = std.debug.FullPanic(panic_with_text);
 
 // Memory
 // ======
@@ -538,6 +630,60 @@ pub fn zig_entry(comptime body: fn () Term) Term {
         h.why = why;
     }
     return body();
+}
+
+/// The entry's IO continuation: `IO.pure`'s `k`, which answers its argument.
+///
+/// `base.bend` writes an `IO(A)` as `@-R -> @k -> IO.OP<R>` and every
+/// composition (`IO.pure`, `IO.bind`) ends by applying `k` to the value the
+/// action produced. The entry is the outermost `k`: a host asked for a `u32`,
+/// so the value the program's IO settles on is the entry's answer, and there
+/// is nothing left to hand it to.
+fn bend_entry_kont(_: *anyopaque, x: Term) anyerror!Step {
+    return .{ .value = x };
+}
+
+/// How many continuation applications the entry drive may make before it calls
+/// the program non-settling. A `do` block is one closure per statement plus the
+/// lambdas the `IO` type itself adds, so this is far above any real program and
+/// still a bound: a closure that answers itself is a named fail-stop, not a
+/// hang.
+pub const ENTRY_DRIVE_MAX: usize = 1 << 20;
+
+pub const ERR_ENTRY_DRIVE: []const u8 =
+    "bend: main's IO action did not settle: its continuation kept answering another closure";
+
+/// DRIVE what `main` returned, the way the C and JS lanes drive it.
+///
+/// A `main` with an `IO` type answers an ACTION, not a value: the Zig lane
+/// builds it as `zig_clo_env(...)`, which is `IO`'s continuation style, and
+/// hands it back to the entry unapplied. The C and JS lanes apply it to the
+/// runtime's continuation and run the result (`io_loop`, `io_run`); this is
+/// that same application, with `run_clo` doing the applying — the mechanism
+/// the emitted code already uses for `IO.bind`.
+///
+/// It is a LOOP rather than one application because the Zig lane keeps the
+/// lambdas the lazy lanes elide: the erased `@-R` of `IO(A)` is a real closure
+/// here, and every `IO.bind` continuation is one too. Each turn applies the
+/// term to the entry continuation, so a layer that ignores its argument (the
+/// erased one) costs a turn and a layer that is an action runs it. The loop
+/// stops the moment the answer is no longer a closure — a value, which is what
+/// the caller wants — and a term that is not a closure to begin with (a pure
+/// `main`'s `u32`, `String`, tuple) is answered unchanged.
+///
+/// The caller MUST already be inside `zig_entry`: the drive allocates, and the
+/// entry reset is what reclaims it.
+pub fn bend_drive(v: Term) Term {
+    var t = v;
+    var steps: usize = 0;
+    while (t == .clo) {
+        if (steps == ENTRY_DRIVE_MAX) {
+            @panic(ERR_ENTRY_DRIVE);
+        }
+        t = run_val(run_clo(t, .{ .clo = .{ .f = bend_entry_kont, .env = NO_ENV } }));
+        steps += 1;
+    }
+    return t;
 }
 
 /// Free a value's block, and everything that block owns. The emitted code
@@ -1306,6 +1452,16 @@ pub fn array_index(i: usize, len: usize) usize {
 
 /// `Array.new(d, v, lgs)`: `2^d` elements, every one `v`. `d + lgs` past
 /// `ARRAY_DEPTH_MAX` is the depth fail-stop, not a wrap.
+///
+/// Every cell gets its OWN owner of `v` (`heap_retain`), because a cell is a
+/// place that outlives the expression that filled it: `Array.get` hands the
+/// cell out, the `Sigma` block it lands in takes that owner, and the pair's
+/// release gives it back. With ONE shared owner for `len` cells the first
+/// release dropped the block under every sibling (#98) — an array of records
+/// then read recycled cells. The incoming owner of `v` is not consumed, so an
+/// array of heap values leaks one owner per `Array.new`; that leak is the
+/// documented, entry-reset-reclaimed kind, and it is the price of each cell
+/// being releasable on its own.
 pub fn array_new(d: Term, v: Term, lgs: Term) Term {
     const l = zig_u32(lgs);
     if (d.nat > ARRAY_DEPTH_MAX or l > ARRAY_DEPTH_MAX) {
@@ -1317,20 +1473,95 @@ pub fn array_new(d: Term, v: Term, lgs: Term) Term {
         return .{ .unit = {} };
     };
     const b = arena().alloc(len) catch return .{ .unit = {} };
-    for (b) |*c| c.* = v;
+    for (b) |*c| {
+        heap_retain(v);
+        c.* = v;
+    }
     return .{ .arr = b };
+}
+
+// An Array value has TWO shapes in this lane, and every primitive here accepts
+// both (they are the same value, not two types):
+//
+//   * FLAT — `Term{ .arr = slice }`, what `array_new` / `array_clone` build and
+//     what the JS lane has (one JS array). `array_index` is its whole rule.
+//   * NODE-SHAPED — `Term{ .ctr }` with tag `ALeaf` (one cell) or `ANode` (the
+//     concatenation of its two halves), which is what the emitted code builds
+//     for an array LITERAL (`zig_ctrn(27/28, ...)`). The JS lane lowers the same
+//     literal to `[x]` / `array_node(xs, ys)`, i.e. to a FLAT array, so the two
+//     shapes must answer the same reads, the same length and the same writes.
+//
+// The tags are the book's, fixed by `base.bend` declaring `Array` before every
+// program's own types; `zig_tag` in `comp.ts` numbers them the same way.
+pub const ARRAY_LEAF_TAG: u32 = 27;
+pub const ARRAY_NODE_TAG: u32 = 28;
+
+/// The number of cells an Array value holds, in EITHER shape: a flat slice
+/// answers its length, a node answers the number of leaves it concatenates.
+fn array_cells(a: Term) usize {
+    return switch (a) {
+        .arr => |s| s.len,
+        .ctr => |c| if (c.tag == ARRAY_LEAF_TAG) 1 else if (c.tag == ARRAY_NODE_TAG
+            and c.flds.len >= 2)
+            array_cells(c.flds[0]) + array_cells(c.flds[1])
+        else
+            0,
+        else => 0,
+    };
+}
+
+/// The cell `i` names, `i` already masked into `[0, len)`. A node descends by
+/// the length of its LOW half, which is the flat order the JS lane's
+/// `array_node` (a concatenation) builds, so index `i` reads the same element
+/// in both shapes.
+fn array_cell(a: Term, i: usize) Term {
+    switch (a) {
+        .arr => |s| return if (i < s.len) s[i] else .{ .unit = {} },
+        .ctr => |c| {
+            if (c.tag == ARRAY_LEAF_TAG) {
+                return if (c.flds.len == 0) .{ .unit = {} } else c.flds[0];
+            }
+            if (c.tag == ARRAY_NODE_TAG and c.flds.len >= 2) {
+                const lo = array_cells(c.flds[0]);
+                return if (i < lo) array_cell(c.flds[0], i)
+                else array_cell(c.flds[1], i - lo);
+            }
+            return .{ .unit = {} };
+        },
+        else => return .{ .unit = {} },
+    }
+}
+
+/// Store into cell `i`, in place, in either shape. In place is the contract
+/// `array_swap`/`array_atomic_*` already rely on: they answer the array they
+/// were handed, not the one `array_set` returns. A node's leaf is a heap
+/// block (`zig_ctrn` copies the fields into one), so the write lands where
+/// every copy of the node can see it.
+fn array_put(a: Term, i: usize, v: Term) void {
+    switch (a) {
+        .arr => |s| if (i < s.len) {
+            s[i] = v;
+        },
+        .ctr => |c| {
+            if (c.tag == ARRAY_LEAF_TAG) {
+                if (c.flds.len != 0) @constCast(c.flds)[0] = v;
+            } else if (c.tag == ARRAY_NODE_TAG and c.flds.len >= 2) {
+                const lo = array_cells(c.flds[0]);
+                if (i < lo) array_put(c.flds[0], i, v)
+                else array_put(c.flds[1], i - lo, v);
+            }
+        },
+        else => {},
+    }
 }
 
 /// `a[i & (len-1)]`, the read `Array.get` and `Array.get_unchecked` share: the
 /// index wraps, as the JS lane's `$0[$1 & $0.length - 1]` does. A zero-length
 /// array has no cell to hand back, so it yields unit rather than trapping.
 fn array_read(a: Term, i: Term) Term {
-    const b = switch (a) {
-        .arr => |s| s,
-        else => return .{ .unit = {} },
-    };
-    if (b.len == 0) return .{ .unit = {} };
-    return b[array_index(i.u32, b.len)];
+    const n = array_cells(a);
+    if (n == 0) return .{ .unit = {} };
+    return array_cell(a, array_index(i.u32, n));
 }
 
 /// The `Sigma` a `get`/`size`/`swap` returns: an ordinary two-field
@@ -1348,21 +1579,84 @@ pub fn array_get_unchecked(a: Term, i: Term, comptime tag: u32) Term {
 }
 
 pub fn array_size(a: Term, comptime tag: u32) Term {
-    const n = switch (a) {
-        .arr => |s| s.len,
-        else => 0,
-    };
-    return array_pair(tag, a, .{ .nat = n });
+    return array_pair(tag, a, .{ .nat = array_cells(a) });
 }
 
 pub fn array_set(a: Term, i: Term, v: Term) Term {
-    switch (a) {
-        .arr => |s| if (s.len != 0) {
-            s[array_index(i.u32, s.len)] = v;
-        },
-        else => {},
-    }
+    const n = array_cells(a);
+    if (n != 0) array_put(a, array_index(i.u32, n), v);
     return a;
+}
+
+// Array match helpers
+// -------------------
+// An emitted `match` on an Array is the JS lane's `length === 1` test plus its
+// two `slice` eliminations (`OPTIMIZED.Array` in `comp.ts`), and it must accept
+// both shapes: a flat 16-cell array splits in half, and so does an `ANode`.
+// Each helper answers a Term with ONE owner the caller holds, so the emitted
+// arm retains it `uses - 1` more times and then releases the scrutinee.
+
+/// The `ALeaf` test: exactly one cell, in either shape.
+pub fn array_is_leaf(a: Term) bool {
+    return switch (a) {
+        .arr => |s| s.len == 1,
+        .ctr => |c| c.tag == ARRAY_LEAF_TAG,
+        else => false,
+    };
+}
+
+/// The value a `+1` owner of `t` is worth: the helper's answer is OWNED.
+fn array_take(t: Term) Term {
+    heap_retain(t);
+    return t;
+}
+
+/// The `ALeaf{x}` arm's `x`.
+pub fn array_leaf_item(a: Term) Term {
+    return switch (a) {
+        .arr => |s| if (s.len == 0) .{ .unit = {} } else array_take(s[0]),
+        .ctr => |c| if (c.tag == ARRAY_LEAF_TAG and c.flds.len != 0)
+            array_take(c.flds[0])
+        else
+            .{ .unit = {} },
+        else => .{ .unit = {} },
+    };
+}
+
+/// `ANode`'s low (`hi == false`) or high half. A node-shaped array already HAS
+/// the half, so it is handed back with an owner of its own; a flat array has no
+/// half to point at, so one is copied out — `slice`, exactly as the JS lane and
+/// the C lane's `blk_half` do, and a write to the copy is invisible through the
+/// parent until the arm rebuilds an `ANode` from it.
+///
+/// The copy is a bulk fill like `array_new`/`array_clone`, so each copied cell
+/// takes its own owner: the half and the parent both hold the element, and
+/// either may be released first.
+fn array_half(a: Term, hi: bool) Term {
+    switch (a) {
+        .arr => |s| {
+            const half = s.len >> 1;
+            const b = arena().alloc(half) catch return .{ .unit = {} };
+            @memcpy(b, s[if (hi) half else 0 ..][0..half]);
+            for (b) |c| heap_retain(c);
+            return .{ .arr = b };
+        },
+        .ctr => |c| {
+            if (c.tag == ARRAY_NODE_TAG and c.flds.len >= 2) {
+                return array_take(c.flds[if (hi) 1 else 0]);
+            }
+            return .{ .unit = {} };
+        },
+        else => return .{ .unit = {} },
+    }
+}
+
+pub fn array_low(a: Term) Term {
+    return array_half(a, false);
+}
+
+pub fn array_high(a: Term) Term {
+    return array_half(a, true);
 }
 
 pub fn array_swap(a: Term, i: Term, v: Term, comptime tag: u32) Term {
@@ -1377,14 +1671,17 @@ pub fn array_swap(a: Term, i: Term, v: Term, comptime tag: u32) Term {
 /// JS lane's `slice()` do the same. A value that is not a flat array has no
 /// cells to copy, so it comes back beside itself.
 ///
-/// The cells are copied as VALUES, like `array_new` fills them: an Array's
-/// block owns only its slice (`Heap.release` is flat), so no element needs a
-/// retain of its own.
+/// The cells are copied as VALUES, like `array_new` fills them, and each
+/// copied cell takes its own owner with `heap_retain` — the copy is a second
+/// place holding the same element, so the two cells must be releasable
+/// independently. (The Array block itself owns only its slice: `Heap.release`
+/// is flat and never walks the cells.)
 pub fn array_clone(a: Term, comptime tag: u32) Term {
     switch (a) {
         .arr => |s| {
             const b = arena().alloc(s.len) catch return .{ .unit = {} };
             @memcpy(b, s);
+            for (b) |c| heap_retain(c);
             return array_pair(tag, a, .{ .arr = b });
         },
         else => {
@@ -1667,9 +1964,9 @@ pub fn io_bytes(sink: *const fn ([*]const u8, usize) callconv(.c) void, t: Term,
 
 // Two effects need a host but no operating system: a clock, and the program's
 // arguments. `wasm32-freestanding` has neither — no clock and no argv — so both
-// are `extern "env"` imports, exactly like `io_print` and `io_random_u32` in
-// the emitter's effect prelude: the host running the module supplies the body
-// (`tools/run_zig_wasm.mjs`).
+// are `extern "env"` imports, exactly like `io_print_err` and
+// `io_random_u32` in the emitter's effect prelude: the host running the module
+// supplies the body (`tools/run_zig_wasm.mjs`).
 //
 // NEITHER IS WIRED YET. `ZIG_EFF` has no entry for either, so no emitted module
 // references `io_now_term`/`io_args_term`, and a `wasm32` module's import
@@ -2373,6 +2670,27 @@ test "array_clone copies the cells, so a write through one is unseen" {
     arena().reset();
 }
 
+test "array_new gives each cell its own owner, so a sibling release cannot free it (#98)" {
+    arena().reset();
+    const rec = zig_ctrn(PAIR, &.{ Term{ .u32 = 3 }, Term{ .u32 = 4 } });
+    const a = array_new(.{ .nat = 1 }, rec, .{ .u32 = 0 });
+    try testing.expectEqual(@as(usize, 2), a.arr.len);
+    // The two cells alias ONE block, and each cell holds an owner of it.
+    try testing.expectEqual(a.arr[0].ctr.flds.ptr, a.arr[1].ctr.flds.ptr);
+    // Handing cell 0 out and releasing it — what a `Sigma` pair does when its
+    // arm is spent — must leave the sibling whole. With a single shared owner
+    // the block died here, which is the #98 read of recycled cells.
+    const got = array_read(a, .{ .u32 = 0 });
+    heap_release(got);
+    try testing.expectEqual(@as(u32, 3), array_read(a, .{ .u32 = 1 }).ctr.flds[0].u32);
+    // A write through one cell is not visible through the other: the write
+    // replaces the CELL, it does not mutate the block the cells share.
+    _ = array_set(a, .{ .u32 = 1 }, zig_ctrn(PAIR, &.{ Term{ .u32 = 9 }, Term{ .u32 = 8 } }));
+    try testing.expectEqual(@as(u32, 3), array_read(a, .{ .u32 = 0 }).ctr.flds[0].u32);
+    try testing.expectEqual(@as(u32, 9), array_read(a, .{ .u32 = 1 }).ctr.flds[0].u32);
+    arena().reset();
+}
+
 test "array_atomic_add wraps at 2^32 and answers the old value" {
     arena().reset();
     const a = array_new(.{ .nat = 0 }, .{ .u32 = 4294967295 }, .{ .u32 = 0 });
@@ -2493,6 +2811,113 @@ test "run_loop turns a closure error into a fail-stop" {
         .fail => |why| try testing.expectEqualStrings(ERR_NAT_MAX, why),
         else => return error.TestUnexpectedResult,
     }
+}
+
+// #66's shape: an eager tier-1 effect answers `Unit` where `base.bend`'s
+// `IO.bind` applies it as the `IO` it should have been. Before this check,
+// `run_clo` read `.clo` off the `.unit` term, built a `.tail` around the
+// garbage code pointer and `run_loop` called it — a wasm trap with no text.
+// A native build segfaults on that call; the point of the check is that this
+// test can run at all.
+test "applying a value that is not a closure is a named fail-stop" {
+    const not_clo = [_]Term{
+        .{ .unit = {} },
+        .{ .nat = 7 },
+        .{ .u32 = 3 },
+        .{ .str = "x" },
+        zig_ctrn(52, &.{.{ .u32 = 1 }}),
+    };
+    for (not_clo) |t| {
+        const out = run_loop(run_clo(t, .{ .unit = {} }));
+        switch (out) {
+            .fail => |why| try testing.expectEqualStrings(ERR_NOT_CLO, why),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    // ... and a real closure still becomes a tail step the loop follows.
+    chain_box = .{ .limit = 1 };
+    switch (run_loop(run_clo(.{ .clo = chain_clo }, .{ .nat = 7 }))) {
+        .value => |v| try testing.expectEqual(@as(u64, 7), v.nat),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "an eager effect's value is handed to its IO continuation" {
+    // `base.bend`'s `IO.bind(m, f)` is `m(kont)`: the tier-1 effects run
+    // EAGERLY, so `m` is the value they produced rather than a function that
+    // would pass it on. The continuation is the closure on the other side, and
+    // it is applied to that value — this is the composition, not a second one.
+    const k = Term{ .clo = .{ .f = bend_entry_kont, .env = NO_ENV } };
+    for ([_]Term{ .{ .unit = {} }, .{ .nat = 7 }, .{ .u32 = 3 } }) |v| {
+        switch (run_loop(run_clo(v, k))) {
+            .value => |got| try testing.expectEqual(v, got),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    // A value with no continuation either side is still a named fail-stop.
+    switch (run_loop(run_clo(.{ .unit = {} }, .{ .nat = 1 }))) {
+        .fail => |why| try testing.expectEqualStrings(ERR_NOT_CLO, why),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+/// One layer of an IO action: it ignores its argument (the erased `@-R` of
+/// `IO(A)` is a real closure in this lane) and answers the next layer.
+fn drive_layer(_: *anyopaque, _: Term) anyerror!Step {
+    return .{ .value = .{ .clo = .{ .f = drive_final, .env = NO_ENV } } };
+}
+
+/// The action's own continuation layer: it answers the value the program
+/// settles on, and records whether the entry handed it a CONTINUATION (the
+/// closure `bend_drive` applies the action to) rather than a bare `Unit`.
+var drive_kont_was_clo: bool = false;
+fn drive_final(_: *anyopaque, x: Term) anyerror!Step {
+    drive_kont_was_clo = x == .clo;
+    return .{ .value = .{ .nat = 11 } };
+}
+
+test "bend_drive applies an IO action to the entry continuation until it settles" {
+    arena().reset();
+    drive_kont_was_clo = false;
+    const v = zig_entry(struct {
+        fn run() Term {
+            return bend_drive(.{ .clo = .{ .f = drive_layer, .env = NO_ENV } });
+        }
+    }.run);
+    // The two layers were applied to the entry continuation, and the answer is
+    // the value the last one produced — not another closure.
+    try testing.expect(drive_kont_was_clo);
+    try testing.expectEqual(@as(u64, 11), v.nat);
+    // The entry reset reclaims the closures the drive created.
+    try testing.expectEqual(@as(usize, 0), arena().live);
+    arena().reset();
+}
+
+test "bend_drive answers a value that is not a closure unchanged" {
+    // A pure `main`'s value is not an action: driving it must not apply it.
+    arena().reset();
+    const u = bend_drive(.{ .u32 = 42 });
+    try testing.expectEqual(@as(u32, 42), u.u32);
+    const n = bend_drive(.{ .nat = 9007199254740993 });
+    try testing.expectEqual(@as(u64, 9007199254740993), n.nat);
+    const s = bend_drive(.{ .str = "y" });
+    try testing.expectEqualStrings("y", s.str);
+    try testing.expect(ENTRY_DRIVE_MAX > 0);
+    try testing.expect(std.mem.startsWith(u8, ERR_ENTRY_DRIVE, "bend: "));
+    arena().reset();
+}
+
+test "a fail-stop's text is what the panic handler is handed" {
+    // `panic_with_text` is the root panic handler (see "Panic" above); a
+    // freestanding module writes `msg` to `env.io_print_err` and then traps,
+    // so the text exists in the module instead of being dropped by
+    // `std.debug.defaultPanic`'s `@trap()`. Natively it defers to the default
+    // handler, which is why this test asserts on the text it is given rather
+    // than on a write.
+    try testing.expect(ERR_NOT_CLO.len > 0);
+    try testing.expect(ERR_TAIL_ESCAPED.len > 0);
+    try testing.expect(std.mem.startsWith(u8, ERR_NOT_CLO, "bend: "));
+    try testing.expect(std.mem.startsWith(u8, ERR_TAIL_ESCAPED, "bend: "));
 }
 
 test "run_loop survives 1,000,000 consecutive tail steps" {
