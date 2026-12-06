@@ -3353,7 +3353,7 @@ function zig_tag(k: Name): number {
 // Effects, tier 1
 // ---------------
 
-// The four effects that need no operating system. Each one is a host import:
+// The effects that need no operating system. Each one is a host import:
 // a `wasm32-freestanding` module has no imports unless it declares them, so
 // `zig_lib` prints an `extern "env"` declaration for each and the host running
 // the wasm supplies the body (`tools/run_zig_wasm.mjs`).
@@ -3363,11 +3363,17 @@ function zig_tag(k: Name): number {
 // freestanding module, so there is no continuation to hand back. Every
 // benchmark's `main` ends in exactly one of these, which is what makes that
 // sound here.
+//
+// `IO.now` and `IO.args` are the two tier-2 effects that need a host but no
+// OS: `runtime.zig` already implements both against `extern "env"` imports,
+// so binding them here is what lets the emitter stop refusing them.
 const ZIG_EFF: Record<Name, string> = Object.setPrototypeOf({
   "IO.print": "io_print_term",
   "IO.print_err": "io_print_err_term",
   "IO.write": "io_write_term",
   "IO.random_u32": "io_random_u32_term",
+  "IO.now": "io_now_term",
+  "IO.args": "io_args_eff",
 }, null);
 
 // Everything else in `bend2/effs/` needs an operating system: files, clocks,
@@ -3385,6 +3391,12 @@ function zig_eff_prelude(): string {
   // `SNil`/`SCon` chain the emitter builds for a computed String (MB-11).
   const s0 = zig_tag("SNil");
   const scon = zig_tag("SCon");
+  // `IO.args` answers an ordinary `List<String>`, so its `Nil`/`Con` tags are
+  // the book's, not the `SNil`/`SCon` pair a String's bytes use. The runtime's
+  // `io_args_term` takes them as arguments because only the emitter knows
+  // them; this thunk bakes them in so the `ZIG_EFF` entry is a plain call.
+  const nil = zig_tag("Nil");
+  const con = zig_tag("Con");
   return `// Effects
 // =======
 //
@@ -3423,6 +3435,10 @@ fn io_write_term(t: Term) Term {
 
 fn io_random_u32_term() Term {
     return Term{ .u32 = io_random_u32() };
+}
+
+fn io_args_eff() Term {
+    return io_args_term(${nil}, ${con});
 }
 `;
 }
