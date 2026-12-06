@@ -3562,23 +3562,15 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
         // runtime to hand it to. `zig_call` emits the host call eagerly.
         return zig_call(sc, m.t.k, m.args);
       }
-      if (m.t.$ === "Ref" && OPERATIONS[m.t.k] !== undefined) {
-        // An intrinsic is not a def that runs, so term_spine leaves m.k null
-        // and hands back the args; the JS lane calls it here too.
-        if (m.args.length === fun_of(m.t.k).live.length) {
-          // `Array.new` needs the words-per-element count, which only the
-          // type knows; js_expr appends the same literal for the same reason.
-          // `intr_of` answers undefined when this lane has no `ZIG` text for
-          // the op; reading `.C` off that undefined was the #52 crash. Name
-          // the refusal instead, and read `.C` only once there is an entry.
-          const it = intr_of(m.t.k);
-          if (it === undefined) {
-            return die(`the zig target does not handle the intrinsic`
-              + ` ${m.t.k} yet`);
-          }
-          return zig_call(sc, m.t.k, it.C === null ? [...m.args,
-            Bend.Lit("U32", lay_arr(lay_el(m.all[0])).lgs)] : m.args);
-        }
+      // An intrinsic is not a def that runs, so term_spine leaves m.k null
+      // and hands back the args; the JS lane calls it here too. `intr_of`
+      // answers undefined when this lane has no `ZIG` text for the op — and
+      // that is NOT a gap: the base.bend body is what runs, exactly as it
+      // does on the JS lane, so the call below is the ordinary def call
+      // (`Map.bit`, `U32.pow`, `U32.popcount`).
+      const ops = m.t.$ === "Ref" && OPERATIONS[m.t.k] !== undefined;
+      const it = ops ? intr_of(m.t.k) : undefined;
+      if (it !== undefined && m.args.length !== fun_of(m.t.k).live.length) {
         return die("the zig target does not handle a partial application yet");
       }
       // A def applied to fewer arguments than it takes: the value is the same
@@ -3596,6 +3588,13 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
       // `App` keeps a bare Ref, which has no argument to drop, out of it.
       if (x.$ === "App" && m.args.length === 0 && m.t.$ !== "Ref") {
         return zig_expr(sc, m.h, ty);
+      }
+      if (ops) {
+        // `Array.new` needs the words-per-element count, which only the type
+        // knows; js_expr appends the same literal for the same reason.
+        return zig_call(sc, m.t.k, it !== undefined && it.C === null
+          ? [...m.args, Bend.Lit("U32", lay_arr(lay_el(m.all[0])).lgs)]
+          : m.args);
       }
       return die("the zig target does not handle a partial application yet");
     }
@@ -4035,9 +4034,11 @@ function zig_region(fn: string, sig: string, params: string[],
 // more than one def. A tail call inside the cycle assigns the loop variables
 // and continues; anything else returns.
 function zig_def(k: Name, def: Bend.Def): string {
-  if (OPERATIONS[k] !== undefined && !intr_of(k)) {
-    return die(`the zig target does not handle the intrinsic ${k} yet`);
-  }
+  // An op this lane has no `ZIG` text for is NOT refused: `intr_of` answers
+  // undefined for it exactly as it does on the JS lane, where the base.bend
+  // body is what runs (`Map.bit`, `U32.pow`, `U32.popcount` all have one).
+  // Refusing here was the whole of the three "does not handle the intrinsic"
+  // causes: the emitter named a gap it could have filled from base.bend.
   if (intr_of(k)) {
     return "";
   }
@@ -4146,26 +4147,52 @@ export function zig_lib(book: Bend.Book): string {
   // A `main` that still takes runtime arguments has no entry value: the C and
   // JS lanes refuse to print a function `main`, and calling `bend_main()` with
   // no arguments was a Zig compile error (`expected 1 argument(s), found 0`).
-  // Name the shape here instead of emitting an entry that cannot build.
+  // Name the shape here instead of emitting an entry that cannot build — and
+  // for a pure `main`, name it with the SAME words `main_pure` uses, because
+  // that is the refusal both other lanes give (`def main(n)` under a `law
+  // main: for n: Nat` is the shape the four `harness_cache_*` files have).
+  // An IO `main` with arguments is a shape no lane can run: the C entry calls
+  // `bend_main()` with no argument either, so it stays a named Zig refusal.
   if (fun_of("main").live.length > 0) {
-    die("the zig target does not handle a main with arguments yet");
+    if (io_type(book) !== null) {
+      die("the zig target does not handle a main with arguments yet");
+    }
+    die("main's type " + Bend.term_show(Bend.term_lower(book.tlds.main.T))
+      + " cannot be printed (a function, a Type, an erased or dependent field)");
   }
   const drive = io_type(book) !== null
     ? `bend_drive(${main}())` : `${main}()`;
+  // `Unit{}` is the unit VALUE, not a value with a printed form. A `check` that
+  // passes and an `IO.pure(Unit, Unit{})` both settle the entry on the
+  // CONSTRUCTOR (`zig_ctrn`), while `IO.print` answers the `.unit` scalar, and
+  // the C and JS lanes' `io_loop`/`io_run` never print an IO action's settled
+  // value at all. Printing the constructor instead reached `io_bytes` with a
+  // term that is not a String — the `io_bytes on a value that is not a String`
+  // trap on a program whose checks all passed.
+  const unit = zig_tag("Unit");
   return `${runtime}\n${zig_eff_prelude()}\n// Program\n// =======\n\n${defs.join("\n\n")}\n\n${clos}${clos === "" ? "" : "\n\n"}`
     + `// The entry: main's value, DRIVEN and PRINTED the way the C and JS\n`
     + `// lanes do it, then narrowed to the u32 exit code the ABI returns.\n`
     + `fn bend_entry_body() Term {\n`
     + `    const v = ${drive};\n`
-    + `    return switch (v) {\n`
+    // A zero-field `Unit` constructor is the unit value, so it is answered as
+    // `.unit` and never handed to the printer.
+    + `    const u = switch (v) {\n`
+    + `        .ctr => |c| if (c.tag == ${unit} and c.flds.len == 0)\n`
+    + `            Term{ .unit = {} }\n`
+    + `        else\n`
+    + `            v,\n`
+    + `        else => v,\n`
+    + `    };\n`
+    + `    return switch (u) {\n`
     // The three scalars the exit code can carry are answered as they are; the
     // narrowing happens outside `zig_entry`, where only their payload is read.
-    + `        .u32, .nat, .unit => v,\n`
+    + `        .u32, .nat, .unit => u,\n`
     // Everything else is a value the exit code cannot carry, so it is PRINTED
     // (the C and JS lanes print it too) and the entry answers `Unit`, which is
     // the exit code 0. A value the printer cannot name is its own named
     // fail-stop, never `ERR_ENTRY_VALUE` for something printable.
-    + `        else => io_print_term(v),\n`
+    + `        else => io_print_term(u),\n`
     + `    };\n}\n\n`
     + `fn bend_entry() callconv(.c) u32 {\n`
     + `    const v = zig_entry(bend_entry_body);\n`
