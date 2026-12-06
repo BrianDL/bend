@@ -3397,15 +3397,28 @@ function zig_eff_prelude(): string {
   // them; this thunk bakes them in so the `ZIG_EFF` entry is a plain call.
   const nil = zig_tag("Nil");
   const con = zig_tag("Con");
+  // `IO.print` is the one tier-1 effect that is COMPILED IN rather than
+  // imported, the way `effs/print.c` is concatenated into a C program: the
+  // implementation is read here and emitted below, so `io_print` is a
+  // definition in the module and a program that only prints links and runs
+  // with no `host.c`. The freestanding branch of that implementation declares
+  // its own `env.io_print` import (`@extern`), so the wasm host contract —
+  // pointer/length, `tools/run_zig_wasm.mjs` — is unchanged. The remaining
+  // tier-1 effects stay `extern "env"`: they are the next issues, one each.
+  const print = fs.readFileSync(new URL("./effs/print.zig", import.meta.url),
+    "utf8").trimEnd();
   return `// Effects
 // =======
 //
 // A freestanding module has no imports unless it declares them. The host
-// supplies these four under the \`env\` module; see tools/run_zig_wasm.mjs.
-extern "env" fn io_print(ptr: [*]const u8, len: usize) void;
+// supplies these three under the \`env\` module; see tools/run_zig_wasm.mjs.
+// 'io_print' is not one of them: its implementation follows, concatenated the
+// way the C lane concatenates 'effs/print.c'.
 extern "env" fn io_print_err(ptr: [*]const u8, len: usize) void;
 extern "env" fn io_write(ptr: [*]const u8, len: usize) void;
 extern "env" fn io_random_u32() u32;
+
+${print}
 
 const io_nl = [1]u8{'\\n'};
 
@@ -4214,7 +4227,16 @@ export function zig_lib(book: Bend.Book): string {
     // answer `0`.
     + `        else => bend_fail(ERR_ENTRY_VALUE),\n`
     + `    };\n}\n\n`
-    + `comptime {\n    @export(&bend_entry, .{ .name = "main" });\n}\n`;
+    + `comptime {\n    @export(&bend_entry, .{ .name = "main" });\n}\n\n`
+    // The NATIVE entry. `zig build-exe p.zig` with no host file has no
+    // `--export=main` and no `-fno-entry`: std.start looks for a `pub fn main`
+    // in the root module and calls it. This is the same `bend_entry` the wasm
+    // lane exports as "main", so both lanes run one entry body and print one
+    // value. std.start accepts a `u8` return, so the `u32` exit code is
+    // truncated to the byte an exit status carries — the kernel truncates a
+    // C `main`'s `int` the same way. A freestanding module has no start code,
+    // so this declaration is simply unused there.
+    + `pub fn main() u8 {\n    return @truncate(bend_entry());\n}\n`;
 }
 
 // Across a host edge a Nat comes in as a number nat_in checks; text gets

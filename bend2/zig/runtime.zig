@@ -37,9 +37,13 @@
 //!   * `run_clo` — it wraps a JS function in an arrow so a self-jump does not
 //!     re-enter the wrapper (`f.j`). `Clo` is already a bare function pointer
 //!     plus an env, so no wrapper exists and `run_tail` needs no `f.j` check.
-//!   * the printing effects, `cli` and `io_sys` — `io_print`, `io_print_err`,
-//!     `io_write` and `io_random_u32` are host imports the emitter declares
-//!     (`ZIG_EFF_PRELUDE`), and the file, socket, process and thread effects
+//!   * the printing effects, `cli` and `io_sys` — `io_print` is no longer an
+//!     import: `bend2/effs/print.zig` is concatenated into the module by the
+//!     emitter's prelude (see `zig_eff_prelude()`), the way the C lane
+//!     concatenates `effs/print.c`, so a native build needs no host file for
+//!     it. `io_print_err`, `io_write` and `io_random_u32` are still host
+//!     imports the emitter declares (`ZIG_EFF_PRELUDE`), and the file, socket,
+//!     process and thread effects
 //!     need an operating system this target does not have. The two tier-2
 //!     effects that need a host but no OS — `IO.now` and `IO.args` — are
 //!     host imports HERE, unwired; see "Tier-2 effects" below.
@@ -1960,9 +1964,9 @@ pub fn io_bytes(sink: *const fn ([*]const u8, usize) callconv(.c) void, t: Term,
 
 // Two effects need a host but no operating system: a clock, and the program's
 // arguments. `wasm32-freestanding` has neither — no clock and no argv — so both
-// are `extern "env"` imports, exactly like `io_print` and `io_random_u32` in
-// the emitter's effect prelude: the host running the module supplies the body
-// (`tools/run_zig_wasm.mjs`).
+// are `extern "env"` imports, exactly like `io_print_err` and
+// `io_random_u32` in the emitter's effect prelude: the host running the module
+// supplies the body (`tools/run_zig_wasm.mjs`).
 //
 // NEITHER IS WIRED YET. `ZIG_EFF` has no entry for either, so no emitted module
 // references `io_now_term`/`io_args_term`, and a `wasm32` module's import
