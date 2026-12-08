@@ -3822,7 +3822,7 @@ function zig_func(sc: Scope, tm: HTerm, ty0: HTerm | null, args: string[],
   const [x, ty] = ty_peel(tm, ty0);
   if (mat_head(x)) {
     if (args.length === 0) {
-      die("the zig target does not handle a match with no scrutinee slot yet");
+      die("the zig target does not handle a match with no scrutinee slot yet [def " + sc.seg.def + " ty " + (ty === null ? "null" : Bend.term_show(Bend.term_lower(ty), -1, [], FL.file)) + " term " + Bend.term_show(Bend.term_lower(x), -1, [], FL.file) + "]");
     }
     return zig_match(sc, x, ty, args, lc, out);
   }
@@ -4014,9 +4014,21 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
       + `${branch("ALeaf", [`array_leaf_item(${s})`])}\n} else {\n`
       + `${branch("ANode", [`array_low(${s})`, `array_high(${s})`])}\n}`);
   }
+  // A default arm's body is the continuation APPLIED to the scrutinee, so it
+  // takes the scrutinee as its first slot: the C lane hands it `u` and the JS
+  // lane hands it `s`. Passing no slot left the arm's own binders one place to
+  // the left, so `match node kb:` in `Map.upd.go` — a default arm whose body is
+  // `Lam(hi) -> Lam(x) -> Mat(kb)` — bound `hi` to the `x` slot and then had no
+  // slot left for the second match (#120 P4). When the continuation never
+  // names it, `arm_self` strips the binder and the release below is what spends
+  // the scrutinee's one owner, exactly as before.
+  const tail = (h: HTerm): [HTerm, number] => arm_self(h, 1, s, ([p]) => p);
   const prongs = arms.map(([k, h]) => {
     if (k === "" || k === "_") {
-      return `    else => {\n${zig_lines(arm(h, [], () => [`heap_release(${s});`]), 8)}\n    },`;
+      const [w, nf] = tail(h);
+      return nf === 0
+        ? `    else => {\n${zig_lines(arm(w, [], () => [`heap_release(${s});`]), 8)}\n    },`
+        : `    else => {\n${zig_lines(arm(w, [s]), 8)}\n    },`;
     }
     const n = ctr_live(FL.book.ctrs[k]).length;
     const fs = [...Array(n).keys()].map((j) => `${s}_f${j}`);
