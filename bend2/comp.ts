@@ -298,8 +298,13 @@ Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
   sqrt: ZIG_MATH("@sqrt"), exp: ZIG_MATH("@exp"), log: ZIG_MATH("@log"),
   log2: ZIG_MATH("@log2"), log10: ZIG_MATH("@log10"),
   sin: ZIG_MATH("@sin"), cos: ZIG_MATH("@cos"), tan: ZIG_MATH("@tan"),
-  asin: ZIG_MATH("@asin"), acos: ZIG_MATH("@acos"), atan: ZIG_MATH("@atan"),
-  sinh: ZIG_MATH("@sinh"), cosh: ZIG_MATH("@cosh"), tanh: ZIG_MATH("@tanh"),
+  // Zig has a builtin for neither the inverse trig trio nor the hyperbolics
+  // (0.17.1: `invalid builtin function: '@asin'`); std.math has all six, and
+  // each is generic over the float type, so the f32 stays an f32.
+  asin: ZIG_MATH("std.math.asin"), acos: ZIG_MATH("std.math.acos"),
+  atan: ZIG_MATH("std.math.atan"),
+  sinh: ZIG_MATH("std.math.sinh"), cosh: ZIG_MATH("std.math.cosh"),
+  tanh: ZIG_MATH("std.math.tanh"),
   floor: ZIG_MATH("@floor"), ceil: ZIG_MATH("@ceil"),
   trunc: ZIG_MATH("@trunc"), abs: ZIG_MATH("@abs"),
   atan2: `zig_f32t(std.math.atan2(zig_f32($0), zig_f32($1)))`,
@@ -3290,6 +3295,7 @@ function js_def(k: Name, def: Bend.Def): void {
   if (intr_of(k)) {
     return;
   }
+  if (process.env.DBG && k === "capture") console.error("CAP", Bend.term_show(Bend.term_lower(fun_of(k).h!)));
   const sc = scope_new();
   sc.seg.def = k;
   FL.unit!.segs.push(sc.seg);
@@ -3506,6 +3512,7 @@ function zig_lam(sc: Scope, x: Of<"Lam">, ty0: HTerm | null): string {
       caps.push([i, n]);
     }
   }
+  if (false) console.error("DEFBODY", id, JSON.stringify([...FL.names]), caps.length, Bend.term_show(Bend.term_lower(o.b)));
   const en = caps.map((_, j) => `zc${id}_${j}`);
   const saved = new Map<number, string | undefined>();
   const set = (i: number, v: string) => {
