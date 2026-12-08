@@ -3510,12 +3510,33 @@ function zig_lam(sc: Scope, x: Of<"Lam">, ty0: HTerm | null): string {
   const o = term_open(x);
   const id = ZIG_SITE++;
   const F = `zig_lam_${id}`;
-  // what the body still uses of what the enclosing scope bound
+  // what the body still uses of what the enclosing scope bound. A binder is
+  // named by `FL.names`, but a match's SCRUTINEE alias is named by the probe
+  // itself (`probe(s)` is called with the Zig name as its `k`), and it is
+  // never in `FL.names` — so a closure that captures the scrutinee was emitted
+  // with an empty environment and referenced a local it could not see
+  // (`use of undeclared identifier '_n_0'`, js_loop_capture). Take the uses
+  // from the TERM, the way `js_expr`'s Lam case does, and resolve each free
+  // index to the name the enclosing scope actually wrote: `FL.names` first,
+  // then the probe's own `k` when that is a local this scope declared.
+  const used = term_uses(o.b);
   const caps: [number, string][] = [];
+  const capped = new Set<string>();
+  const cap = (i: number, n: string | undefined) => {
+    if (n === undefined || i === o.ps[0].i || capped.has(n)
+      || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(n)
+      || (Bend.pmap_get(used, i) ?? 0) === 0) {
+      return;
+    }
+    capped.add(n);
+    caps.push([i, n]);
+  };
   for (const [i, n] of [...FL.names]) {
-    if (i !== o.ps[0].i && /^[A-Za-z_][A-Za-z0-9_]*$/.test(n)
-      && rest_use([o.b], PROBES[i]) > 0) {
-      caps.push([i, n]);
+    cap(i, n);
+  }
+  for (const [i, n] of Bend.pmap_to_array(used)) {
+    if (n > 0 && !FL.names.has(i) && FL.locals.has(PROBES[i]?.k)) {
+      cap(i, PROBES[i].k);
     }
   }
   if (false) console.error("DEFBODY", id, JSON.stringify([...FL.names]), caps.length, Bend.term_show(Bend.term_lower(o.b)));
