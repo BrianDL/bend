@@ -311,7 +311,10 @@ Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
   bits: `zig_u32t(f32_bits(zig_f32($0)))`,
   to_u32: `zig_u32t(f32_to_u32(zig_f32($0)))`,
   from_nat: `zig_f32t(@floatFromInt(zig_nat($0)))`,
-  show: `zig_str(f32_show(zig_buf(), zig_f32($0)))`,
+  // A `String` that a `base.bend` def `match`es must be the `Chr`/`SCon`
+  // chain, not a `.str`: the Zig match reads `.ctr.tag`. `str_chain` is
+  // `string_append`'s own builder.
+  show: `str_chain(f32_show(zig_buf(), zig_f32($0)), $N, $C, $H)`,
   // `F32.read` answers a `Maybe`, so the emitter passes the book's `Some`/
   // `None` tags (`$M`/`$O`) the way it passes `$T`/`$F` for a Bool; the runtime
   // parses either shape of a `String` and rounds the text to f32 in one step.
@@ -325,9 +328,12 @@ Object.assign(OPERATIONS, {
   "U32.to_f32": { ...OPERATIONS["U32.to_f32"],
     ZIG: "zig_f32t(@floatFromInt(zig_u32($0)))" },
   // `U32.show` is a base.bend def that builds a cons-list of `Char`; the Zig
-  // lane holds a `String` as a `[]const u8`, so that def has no shape here.
+  // lane spells the digits itself, then answers the SAME cons-list with
+  // `str_chain` — a `.str` here is a `String` no `match` in `base.bend` can
+  // read (`Map.bit`/`Map.msb` walk `SNil`/`SCon`), which lost the `Set` key
+  // `U32.show(12)` in `evening_program`.
   // No C or JS field: `has` is false for those lanes, which keep the def.
-  "U32.show": { ZIG: "zig_str(u32_show(zig_u32_buf_get(), zig_u32($0)))" },
+  "U32.show": { ZIG: "str_chain(u32_show(zig_u32_buf_get(), zig_u32($0)), $N, $C, $H)" },
 });
 
 Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
@@ -3669,9 +3675,10 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
         FL.names.set(p.i, live[j] ? ns[j] : "Term{ .unit = {} }");
       });
       const b = zig_nest(zig_expr(sc, o.b, ty), 4);
+      const lab = "blk" + String(ZIG_BLK++);
       return decls.length === 0 ? b
-        : `blk: {\n${decls.map((l) => zig_lines(l, 4)).join("\n")}\n`
-          + `    break :blk ${b};\n}`;
+        : `${lab}: {\n${decls.map((l) => zig_lines(l, 4)).join("\n")}\n`
+          + `    break :${lab} ${b};\n}`;
     }
     case "Lit": {
       if (x.k === "U32") {
@@ -3756,6 +3763,13 @@ type ZigLoop = {
 };
 
 let ZIG_UID = 0;
+
+// The counter behind a `Let`'s `blk:` label. A `Let` nests inside another
+// `Let`'s expression (`blk: { ... break :blk blk: { ... } }`), and Zig refuses
+// a label redefined in a nested block — `redefinition of label 'blk'` on
+// `string_contains_lent`, whose two `ab`/`ba` binders sit in one expression.
+// One counter per def (reset with `ZIG_UID`) makes every label distinct.
+let ZIG_BLK = 0;
 
 // uses_of counts how many times a bound name is used as a VALUE in the Zig an
 // arm emitted — a use that spends the one owner the binding holds. A mention
@@ -4159,6 +4173,7 @@ export function zig_lib(book: Bend.Book): string {
   }
   file_book(["main"]);
   ZIG_UID = 0;
+  ZIG_BLK = 0;
   ZIG_SITE = 0;
   ZIG_CLOS = [];
   // A closure application needs no trampoline wrapper: zig_expr runs it to a

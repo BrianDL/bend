@@ -1366,6 +1366,29 @@ pub fn string_append(a: Term, b: Term, s0: u32, scon: u32, chr: u32) Term {
     return end;
 }
 
+/// A `.str` as the `Chr`/`SCon` CHAIN the other lanes hold a `String` as.
+///
+/// `U32.show`/`F32.show` are text overrides here, so they answered a `.str`
+/// — but a `.str` is unreadable to every `base.bend` def that `match`es a
+/// `String` (`Map.bit` walks `SNil`/`SCon{c, t}`), and the Zig match reads
+/// `.ctr.tag`. That is the same reason `string_append` answers a chain: a
+/// `Set`/`Map` key spelled `U32.show(n)` sat in a trie whose bit position was
+/// computed by `Map.msb` over a `.str`, so the key was never found
+/// (`evening_program`: `80111` for `81111`). Codepoints, not bytes, so the
+/// chain says what a literal says.
+pub fn str_chain(s: []const u8, s0: u32, scon: u32, chr: u32) Term {
+    var first: ?Term = null;
+    var tail: ?[]Term = null;
+    if (!str_push_all(.{ .str = s }, &first, &tail, s0, scon, chr)) {
+        return .{ .unit = {} };
+    }
+    if (tail) |f| {
+        f[1] = zig_ctr_at(s0);
+        return first.?;
+    }
+    return zig_ctr_at(s0);
+}
+
 /// `String.length`: the number of CHARS, as `RuntimeJs`'s
 /// `[...str_out($0)].length` counts them and as base.bend's cons count does —
 /// codepoints, not bytes.
