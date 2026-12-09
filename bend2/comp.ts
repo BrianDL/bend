@@ -3540,7 +3540,7 @@ fn bend_pv_put_quoted(s: []const u8) void {
         10 => bend_pv_put("\\n"),
         9 => bend_pv_put("\\t"),
         13 => bend_pv_put("\\r"),
-        0 => bend_pv_put("\\0"),
+        0 => bend_pv_put("\\x00"),
         92 => bend_pv_put("\\\\"),
         34 => bend_pv_put("\\\""),
         else => if (b < 32 or b == 127)
