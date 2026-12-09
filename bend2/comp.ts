@@ -3489,19 +3489,19 @@ function zig_value_printer(): string {
   const tbl = names.map((n) => zig_text(n)).join(", ");
   return `// The entry's value printer
 // -------------------------
-const bend_ctr_name = [_][]const u8{ ${tbl} };
+const bend_pv_ctr_name = [_][]const u8{ ${tbl} };
 const BEND_TUPLE = ${zig_tag("Tuple")};
 const BEND_NIL = ${zig_tag("Nil")};
 const BEND_CON = ${zig_tag("Con")};
 
-fn bend_put(s: []const u8) void {
+fn bend_pv_put(s: []const u8) void {
     io_print(s.ptr, s.len);
 }
 
-fn bend_put_nat(n: u64) void {
+fn bend_pv_put_nat(n: u64) void {
     var buf: [20]u8 = undefined;
     if (n == 0) {
-        bend_put("0");
+        bend_pv_put("0");
         return;
     }
     var i: usize = buf.len;
@@ -3510,10 +3510,10 @@ fn bend_put_nat(n: u64) void {
         i -= 1;
         buf[i] = '0' + @as(u8, @intCast(v % 10));
     }
-    bend_put(buf[i..]);
+    bend_pv_put(buf[i..]);
 }
 
-fn bend_put_uhex(x: u32) void {
+fn bend_pv_put_uhex(x: u32) void {
     const hex = "0123456789abcdef";
     var buf: [8]u8 = undefined;
     var i: usize = buf.len;
@@ -3526,69 +3526,69 @@ fn bend_put_uhex(x: u32) void {
         i -= 1;
         buf[i] = '0';
     }
-    bend_put("\\u{");
-    bend_put(buf[i..]);
-    bend_put("}");
+    bend_pv_put("\\\\u{");
+    bend_pv_put(buf[i..]);
+    bend_pv_put("}");
 }
 
 /// A String as String.quote spells it: the escapes base.bend names, then the
 /// character raw, and \\u{hex} for a control or DEL. A byte past ASCII is a
 /// scalar this lane already holds as UTF-8, so it goes through unchanged.
-fn bend_put_quoted(s: []const u8) void {
-    bend_put("\\\"");
+fn bend_pv_put_quoted(s: []const u8) void {
+    bend_pv_put("\\\"");
     for (s) |b| switch (b) {
-        10 => bend_put("\\n"),
-        9 => bend_put("\\t"),
-        13 => bend_put("\\r"),
-        0 => bend_put("\\0"),
-        92 => bend_put("\\\\"),
-        34 => bend_put("\\\""),
+        10 => bend_pv_put("\\n"),
+        9 => bend_pv_put("\\t"),
+        13 => bend_pv_put("\\r"),
+        0 => bend_pv_put("\\0"),
+        92 => bend_pv_put("\\\\"),
+        34 => bend_pv_put("\\\""),
         else => if (b < 32 or b == 127)
-            bend_put_uhex(b)
+            bend_pv_put_uhex(b)
         else
-            bend_put(&[_]u8{b}),
+            bend_pv_put(&[_]u8{b}),
     };
-    bend_put("\\\"");
+    bend_pv_put("\\\"");
 }
 
-fn bend_show(t: Term) void {
+fn bend_pv_show(t: Term) void {
     switch (t) {
-        .u32 => |u| bend_put(u32_show(zig_u32_buf_get(), u)),
-        .f32 => |f| bend_put(f32_show(zig_buf(), f)),
+        .u32 => |u| bend_pv_put(u32_show(zig_u32_buf_get(), u)),
+        .f32 => |f| bend_pv_put(f32_show(zig_buf(), f)),
         .nat => |n| {
-            bend_put_nat(n);
-            bend_put("n");
+            bend_pv_put_nat(n);
+            bend_pv_put("n");
         },
-        .str => |s| bend_put_quoted(s),
-        .unit => bend_put("Unit{}"),
+        .str => |s| bend_pv_put_quoted(s),
+        .unit => bend_pv_put("Unit{}"),
         .arr => |a| {
-            bend_put("[");
+            bend_pv_put("[");
             for (a, 0..) |e, j| {
-                if (j != 0) bend_put(", ");
-                bend_show(e);
+                if (j != 0) bend_pv_put(", ");
+                bend_pv_show(e);
             }
-            bend_put("]");
+            bend_pv_put("]");
         },
         .ctr => |c| {
             if (c.tag == BEND_TUPLE and c.flds.len != 0) {
-                bend_put("(");
+                bend_pv_put("(");
                 for (c.flds, 0..) |f, j| {
-                    if (j != 0) bend_put(", ");
-                    bend_show(f);
+                    if (j != 0) bend_pv_put(", ");
+                    bend_pv_show(f);
                 }
-                bend_put(")");
+                bend_pv_put(")");
             } else if (c.tag == BEND_NIL and c.flds.len == 0) {
-                bend_put("[]");
+                bend_pv_put("[]");
             } else if (c.tag == BEND_CON and c.flds.len == 2) {
-                bend_show_list(c.flds[1], c.flds[0]);
+                bend_pv_show_list(c.flds[1], c.flds[0]);
             } else {
-                bend_put(if (c.tag < bend_ctr_name.len) bend_ctr_name[c.tag] else "?");
-                bend_put("{");
+                bend_pv_put(if (c.tag < bend_pv_ctr_name.len) bend_pv_ctr_name[c.tag] else "?");
+                bend_pv_put("{");
                 for (c.flds, 0..) |f, j| {
-                    if (j != 0) bend_put(", ");
-                    bend_show(f);
+                    if (j != 0) bend_pv_put(", ");
+                    bend_pv_show(f);
                 }
-                bend_put("}");
+                bend_pv_put("}");
             }
         },
         // A function has no printed form on any lane (main_pure refuses it),
@@ -3597,33 +3597,33 @@ fn bend_show(t: Term) void {
     }
 }
 
-fn bend_show_list(tail: Term, head: Term) void {
-    bend_put("[");
-    bend_show(head);
+fn bend_pv_show_list(tail: Term, head: Term) void {
+    bend_pv_put("[");
+    bend_pv_show(head);
     var cur = tail;
     while (true) switch (cur) {
         .ctr => |c| {
             if (c.tag == BEND_NIL and c.flds.len == 0) break;
             if (c.tag != BEND_CON or c.flds.len != 2) {
-                bend_put(", ");
-                bend_show(cur);
+                bend_pv_put(", ");
+                bend_pv_show(cur);
                 break;
             }
-            bend_put(", ");
-            bend_show(c.flds[0]);
+            bend_pv_put(", ");
+            bend_pv_show(c.flds[0]);
             cur = c.flds[1];
         },
         else => {
-            bend_put(", ");
-            bend_show(cur);
+            bend_pv_put(", ");
+            bend_pv_show(cur);
             break;
         },
     };
-    bend_put("]");
+    bend_pv_put("]");
 }
 
-fn bend_print_value(t: Term) Term {
-    bend_show(t);
+fn bend_pv_print_value(t: Term) Term {
+    bend_pv_show(t);
     io_print(&io_nl, io_nl.len);
     return Term{ .unit = {} };
 }
@@ -4441,7 +4441,7 @@ export function zig_lib(book: Bend.Book): string {
   // entry's own printer (`zig_value_printer`) — not by `io_print_term`, which
   // knows only Strings and trapped on every constructor.
   const printer = io_main ? "" : `\n${zig_value_printer()}`;
-  const carry = io_main ? `Term{ .unit = {} }` : "bend_print_value(u)";
+  const carry = io_main ? `Term{ .unit = {} }` : "bend_pv_print_value(u)";
   return `${runtime}\n${zig_eff_prelude()}\n// Program\n// =======\n\n${defs.join("\n\n")}\n\n${clos}${clos === "" ? "" : "\n\n"}`
     + `// The entry: main's value, DRIVEN and PRINTED the way the C and JS\n`
     + `// lanes do it, then narrowed to the u32 exit code the ABI returns.\n`
