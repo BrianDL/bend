@@ -256,22 +256,6 @@ pub fn run_clo(f: Term, x: Term) Step {
     };
 }
 
-/// Spend one layer of a closure that the CHECKER erased.
-///
-/// The spine `m(R, k)` names two applications while only `k` is a runtime
-/// value: `IO(A)` is `@-R -> @k -> IO.OP<R>`, so the value `m` has one layer
-/// per DECLARED argument and the erased `R` layer still has to be consumed
-/// before `k`. A layer that is not there is not consumed: an eager effect
-/// (`IO.print`) answers its value rather than a closure, and that value goes
-/// to the continuation unchanged, exactly as `run_clo`'s non-closure arm does.
-/// So this is `run_clo` with "nothing to apply" meaning "nothing to spend".
-pub fn run_erase(f: Term) Term {
-    return switch (f) {
-        .clo => run_val(run_clo(f, .{ .unit = {} })),
-        else => f,
-    };
-}
-
 // Panic
 // =====
 

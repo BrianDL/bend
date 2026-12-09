@@ -3468,168 +3468,6 @@ fn io_args_eff() Term {
 `;
 }
 
-// The entry's VALUE PRINTER.
-//
-// A pure `main` answers a value the `u32` exit code cannot carry, and the C and
-// JS lanes print it with the `main.show` printer `main_pure` builds: a String
-// is QUOTED (`String.quote`), a Nat carries its `n`, a tuple is `(a, b)`, a
-// list is `[a, b]`, and any other constructor is `Name{a, b}`. The entry used
-// to hand that value to `io_print_term`, which is `IO.print`'s printer and
-// knows only Strings, so a constructor reached `io_bytes` as "a value that is
-// not a String" — the trap on every pure `main` whose answer is not a scalar.
-//
-// This walks the value with the book's OWN tag table, so the entry needs no
-// type at run time: the tag is the name (`zig_tag` is the same index), and the
-// three shapes that are punctuation rather than a name — `Tuple`, `Nil`, `Con`
-// — are the same three `main_pure` special-cases. It is emitted only for a pure
-// `main`, so an IO module is byte-for-byte what it was.
-function zig_value_printer(): string {
-  const ctrs = Object.keys(FL.book.ctrs);
-  const names = ["", ...ctrs.map((k) => Bend.name_key(k))];
-  const tbl = names.map((n) => zig_text(n)).join(", ");
-  return `// The entry's value printer
-// -------------------------
-const bend_pv_ctr_name = [_][]const u8{ ${tbl} };
-const BEND_TUPLE = ${zig_tag("Tuple")};
-const BEND_NIL = ${zig_tag("Nil")};
-const BEND_CON = ${zig_tag("Con")};
-
-fn bend_pv_put(s: []const u8) void {
-    io_print(s.ptr, s.len);
-}
-
-fn bend_pv_put_nat(n: u64) void {
-    var buf: [20]u8 = undefined;
-    if (n == 0) {
-        bend_pv_put("0");
-        return;
-    }
-    var i: usize = buf.len;
-    var v = n;
-    while (v != 0) : (v /= 10) {
-        i -= 1;
-        buf[i] = '0' + @as(u8, @intCast(v % 10));
-    }
-    bend_pv_put(buf[i..]);
-}
-
-fn bend_pv_put_uhex(x: u32) void {
-    const hex = "0123456789abcdef";
-    var buf: [8]u8 = undefined;
-    var i: usize = buf.len;
-    var v = x;
-    while (v != 0) : (v /= 16) {
-        i -= 1;
-        buf[i] = hex[v % 16];
-    }
-    if (i == buf.len) {
-        i -= 1;
-        buf[i] = '0';
-    }
-    bend_pv_put("\\\\u{");
-    bend_pv_put(buf[i..]);
-    bend_pv_put("}");
-}
-
-/// A String as String.quote spells it: the escapes base.bend names, then the
-/// character raw, and \\u{hex} for a control or DEL. A byte past ASCII is a
-/// scalar this lane already holds as UTF-8, so it goes through unchanged.
-fn bend_pv_put_quoted(s: []const u8) void {
-    bend_pv_put("\\\"");
-    for (s) |b| switch (b) {
-        10 => bend_pv_put("\\n"),
-        9 => bend_pv_put("\\t"),
-        13 => bend_pv_put("\\r"),
-        0 => bend_pv_put("\\x00"),
-        92 => bend_pv_put("\\\\"),
-        34 => bend_pv_put("\\\""),
-        else => if (b < 32 or b == 127)
-            bend_pv_put_uhex(b)
-        else
-            bend_pv_put(&[_]u8{b}),
-    };
-    bend_pv_put("\\\"");
-}
-
-fn bend_pv_show(t: Term) void {
-    switch (t) {
-        .u32 => |u| bend_pv_put(u32_show(zig_u32_buf_get(), u)),
-        .f32 => |f| bend_pv_put(f32_show(zig_buf(), f)),
-        .nat => |n| {
-            bend_pv_put_nat(n);
-            bend_pv_put("n");
-        },
-        .str => |s| bend_pv_put_quoted(s),
-        .unit => bend_pv_put("Unit{}"),
-        .arr => |a| {
-            bend_pv_put("[");
-            for (a, 0..) |e, j| {
-                if (j != 0) bend_pv_put(", ");
-                bend_pv_show(e);
-            }
-            bend_pv_put("]");
-        },
-        .ctr => |c| {
-            if (c.tag == BEND_TUPLE and c.flds.len != 0) {
-                bend_pv_put("(");
-                for (c.flds, 0..) |f, j| {
-                    if (j != 0) bend_pv_put(", ");
-                    bend_pv_show(f);
-                }
-                bend_pv_put(")");
-            } else if (c.tag == BEND_NIL and c.flds.len == 0) {
-                bend_pv_put("[]");
-            } else if (c.tag == BEND_CON and c.flds.len == 2) {
-                bend_pv_show_list(c.flds[1], c.flds[0]);
-            } else {
-                bend_pv_put(if (c.tag < bend_pv_ctr_name.len) bend_pv_ctr_name[c.tag] else "?");
-                bend_pv_put("{");
-                for (c.flds, 0..) |f, j| {
-                    if (j != 0) bend_pv_put(", ");
-                    bend_pv_show(f);
-                }
-                bend_pv_put("}");
-            }
-        },
-        // A function has no printed form on any lane (main_pure refuses it),
-        // so this is a named fail-stop, never a plausible-looking text.
-        .clo => @panic("bend: main's value is a function, which has no printed form"),
-    }
-}
-
-fn bend_pv_show_list(tail: Term, head: Term) void {
-    bend_pv_put("[");
-    bend_pv_show(head);
-    var cur = tail;
-    while (true) switch (cur) {
-        .ctr => |c| {
-            if (c.tag == BEND_NIL and c.flds.len == 0) break;
-            if (c.tag != BEND_CON or c.flds.len != 2) {
-                bend_pv_put(", ");
-                bend_pv_show(cur);
-                break;
-            }
-            bend_pv_put(", ");
-            bend_pv_show(c.flds[0]);
-            cur = c.flds[1];
-        },
-        else => {
-            bend_pv_put(", ");
-            bend_pv_show(cur);
-            break;
-        },
-    };
-    bend_pv_put("]");
-}
-
-fn bend_pv_print_value(t: Term) Term {
-    bend_pv_show(t);
-    io_print(&io_nl, io_nl.len);
-    return Term{ .unit = {} };
-}
-`;
-}
-
 function zig_nest(s: string, n: number): string {
   return s.replace(/\n/g, "\n" + " ".repeat(n));
 }
@@ -3645,33 +3483,6 @@ function zig_lines(s: string, n: number): string {
 let ZIG_CLOS: string[] = [];
 let ZIG_SITE = 0;
 
-// zig_layers counts the applications a runtime closure still needs that the
-// spine of `f` does NOT spell as a live argument: the checker erases a Type
-// (and an `@-` field) from an application, but the value a lambda makes has one
-// layer per DECLARED argument. `IO(A)` is `@-R -> @k -> IO.OP<R>`, so
-// `m(R, k)` is two applications while only `k` is a runtime value; applying the
-// term once landed on the `k` layer and left it UNAPPLIED, which is why a `do`
-// block whose statement answers `IO.pure` settled on the bound value and never
-// ran the rest of the block (`bend: io_bytes on a value that is not a String`
-// was the entry printing that value). A def's Zig signature already omits the
-// erased domains, so only a Term callee needs the extra layer.
-function zig_layers(f: HTerm): number {
-  const sp = term_spine(f);
-  return sp.t.$ === "Ref" ? 0 : sp.all.length - sp.args.length;
-}
-
-// zig_clo_apply is `run_val(run_clo(f, x))` with one `run_erase` per erased
-// layer first. The erased layer never reads its argument (`zig_lam` emits
-// `_ = x;` for it), and a value that is already settled has no layer to spend,
-// so `run_erase` is a no-op on it.
-function zig_clo_apply(sc: Scope, f: HTerm, x: string): string {
-  let out = zig_expr(sc, f);
-  for (let i = zig_layers(f); i > 0; i -= 1) {
-    out = `run_erase(${out})`;
-  }
-  return `run_val(run_clo(${out}, ${x}))`;
-}
-
 // zig_step prints a term as a `Step`, which is what a closure function returns:
 // applying a closure is a tail step the trampoline continues, and anything else
 // settles into a value.
@@ -3679,13 +3490,7 @@ function zig_step(sc: Scope, tm: HTerm, ty0: HTerm | null): string {
   const [x, ty] = ty_peel(tm, ty0);
   const m = term_spine(x);
   if (m.k === CLO_APPLY) {
-    // An erased layer has to be consumed before the live one, so a spine that
-    // dropped one cannot stay a tail step: settle the value instead of handing
-    // the trampoline a call that is one layer short.
-    return zig_layers(m.xs[0]) === 0
-      ? `return run_clo(${zig_expr(sc, m.xs[0])}, ${zig_expr(sc, m.xs[1])});`
-      : `return .{ .value = ${zig_nest(zig_clo_apply(sc, m.xs[0],
-        zig_expr(sc, m.xs[1])), 4)} };`;
+    return `return run_clo(${zig_expr(sc, m.xs[0])}, ${zig_expr(sc, m.xs[1])});`;
   }
   return `return .{ .value = ${zig_nest(zig_expr(sc, x, ty), 4)} };`;
 }
@@ -3853,7 +3658,7 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
       if (m.k === CLO_APPLY) {
         // a call of a Term that is not a known def: run it through the
         // trampoline rather than calling it, as the JS lane does
-        return zig_clo_apply(sc, m.xs[0], zig_expr(sc, m.xs[1]));
+        return `run_val(run_clo(${zig_expr(sc, m.xs[0])}, ${zig_expr(sc, m.xs[1])}))`;
       }
       if (m.k !== null) {
         return zig_call(sc, m.k, m.xs);
@@ -4506,7 +4311,6 @@ export function zig_lib(book: Bend.Book): string {
   }
   const drive = io_type(book) !== null
     ? `bend_drive(${main}())` : `${main}()`;
-  const io_main = io_type(book) !== null;
   // `Unit{}` is the unit VALUE, not a value with a printed form. A `check` that
   // passes and an `IO.pure(Unit, Unit{})` both settle the entry on the
   // CONSTRUCTOR (`zig_ctrn`), while `IO.print` answers the `.unit` scalar, and
@@ -4515,14 +4319,6 @@ export function zig_lib(book: Bend.Book): string {
   // term that is not a String — the `io_bytes on a value that is not a String`
   // trap on a program whose checks all passed.
   const unit = zig_tag("Unit");
-  // An IO `main` has no entry VALUE to print: the C and JS lanes run the action
-  // (`io_loop` / `io_run`) and print only what its effects print, so the
-  // settled term is answered as `Unit` whatever shape it has. A pure `main`
-  // answers a value, and the value the exit code cannot carry is printed by the
-  // entry's own printer (`zig_value_printer`) — not by `io_print_term`, which
-  // knows only Strings and trapped on every constructor.
-  const printer = io_main ? "" : `\n${zig_value_printer()}`;
-  const carry = io_main ? `Term{ .unit = {} }` : "bend_pv_print_value(u)";
   return `${runtime}\n${zig_eff_prelude()}\n// Program\n// =======\n\n${defs.join("\n\n")}\n\n${clos}${clos === "" ? "" : "\n\n"}`
     + `// The entry: main's value, DRIVEN and PRINTED the way the C and JS\n`
     + `// lanes do it, then narrowed to the u32 exit code the ABI returns.\n`
@@ -4541,13 +4337,12 @@ export function zig_lib(book: Bend.Book): string {
     // The three scalars the exit code can carry are answered as they are; the
     // narrowing happens outside `zig_entry`, where only their payload is read.
     + `        .u32, .nat, .unit => u,\n`
-    // Everything else is a value the exit code cannot carry: a pure `main`'s
-    // value is PRINTED (the C and JS lanes print it too) and the entry answers
-    // `Unit`, which is the exit code 0; an IO `main` prints nothing, because
-    // its action's settled value is not an entry value on any lane.
-    + `        else => ${carry},\n`
-    + `    };\n}\n`
-    + printer + `\n`
+    // Everything else is a value the exit code cannot carry, so it is PRINTED
+    // (the C and JS lanes print it too) and the entry answers `Unit`, which is
+    // the exit code 0. A value the printer cannot name is its own named
+    // fail-stop, never `ERR_ENTRY_VALUE` for something printable.
+    + `        else => io_print_term(u),\n`
+    + `    };\n}\n\n`
     + `fn bend_entry() callconv(.c) u32 {\n`
     + `    const v = zig_entry(bend_entry_body);\n`
     + `    return switch (v) {\n`
