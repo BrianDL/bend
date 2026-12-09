@@ -3590,6 +3590,66 @@ function zig_lam(sc: Scope, x: Of<"Lam">, ty0: HTerm | null): string {
   return `zig_clo_env(${F}, &.{${caps.map(([, n]) => n).join(", ")}})`;
 }
 
+// zig_mat_clo is a Mat in EXPRESSION position: a match that has not been
+// handed its scrutinee yet, because the annotation kept the application
+// (`{(\{LT: …}) : (Cmp) -> (U32)}(x)`). The C lane builds a closure there
+// (`emit_clo`) and the JS lane builds `(x) => { … }` — the match IS a function
+// of one argument — so the Zig lane builds the same closure: one site function
+// whose body is the match, walked in tail position with `x` as the scrutinee
+// slot, settling as a `Step` through `zig_step` instead of a `Term`. Applying
+// it goes through the trampoline like every other closure.
+//
+// The captures are `zig_lam`'s: what the match still uses of what the
+// enclosing scope bound. The scrutinee is not among them — it is the argument
+// the closure waits for.
+function zig_mat_clo(sc: Scope, x: HTerm, ty0: HTerm | null): string {
+  const id = ZIG_SITE++;
+  const F = `zig_lam_${id}`;
+  const used = term_uses(x);
+  const caps: [number, string][] = [];
+  const capped = new Set<string>();
+  const cap = (i: number, n: string | undefined) => {
+    if (n === undefined || capped.has(n)
+      || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(n)
+      || (Bend.pmap_get(used, i) ?? 0) === 0) {
+      return;
+    }
+    capped.add(n);
+    caps.push([i, n]);
+  };
+  for (const [i, n] of [...FL.names]) {
+    cap(i, n);
+  }
+  for (const [i, n] of Bend.pmap_to_array(used)) {
+    if (n > 0 && !FL.names.has(i) && FL.locals.has(PROBES[i]?.k)) {
+      cap(i, PROBES[i].k);
+    }
+  }
+  const en = caps.map((_, j) => `zc${id}_${j}`);
+  const saved = new Map<number, string | undefined>();
+  caps.forEach(([i], j) => {
+    if (!saved.has(i)) {
+      saved.set(i, FL.names.get(i));
+    }
+    FL.names.set(i, en[j]);
+  });
+  const body: string[] = [];
+  zig_func(sc, x, ty0, ["x"], null, body, zig_step);
+  for (const [i, v] of saved) {
+    if (v === undefined) {
+      FL.names.delete(i);
+    } else {
+      FL.names.set(i, v);
+    }
+  }
+  const fn = [caps.length === 0 ? "    _ = env;"
+    : "    const e: [*]const Term = @ptrCast(@alignCast(env));",
+  ...caps.map((_, j) => `    const ${en[j]} = e[${j}];`),
+  zig_lines(body.join("\n"), 4)].join("\n");
+  ZIG_CLOS.push(`fn ${F}(env: *anyopaque, x: Term) anyerror!Step {\n${fn}\n}`);
+  return `zig_clo_env(${F}, &.{${caps.map(([, n]) => n).join(", ")}})`;
+}
+
 // zig_word reads the 32-bit word out of the one field of a `U32` or `F32`
 // constructor: the field is a `Word(32n)`, which this lane holds as a `u32`, so
 // the word IS the term. `zig_u32` is the runtime's own reader for it, so the
@@ -3737,9 +3797,22 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
       return die(`the zig target does not handle a ${x.k} literal yet`);
     }
     case "Mat": {
-      return die("the zig target does not handle a match outside a tail position yet");
+      return zig_mat_clo(sc, x, ty);
     }
     case "Lam": {
+      // An ERASED binder (`-R` of `IO(A)`, a `Type` argument) has no runtime
+      // value, so it is not a closure layer: the JS lane binds `null` and
+      // walks straight into the body (`js_expr`'s `!fun_live` case), and
+      // `zig_func` skips it in tail position for the same reason. Emitting a
+      // layer here gave every eta-expanded `IO` value one layer MORE than the
+      // JS lane has, and `IO.bind`'s single `run_clo(m, kont)` then filled
+      // that erased layer instead of running the action: `map_bit_native`
+      // printed nothing and `array_fork_unshare` lost its second `do` block.
+      if (!fun_live(x, ty)) {
+        const o = term_open(x);
+        FL.names.set(o.ps[0].i, "Term{ .unit = {} }");
+        return zig_expr(sc, o.b, ty_all(ty).B(DUMMY));
+      }
       return zig_lam(sc, x, ty);
     }
     case "Efq": {
@@ -3872,17 +3945,24 @@ function zig_open(sc: Scope, x: Of<"Let">, out: string[]): HTerm {
 // and the term left over is either a return or a tail jump inside the loop.
 // The argument slots are threaded exactly as js_func threads them, because a
 // match's scrutinee is its first slot.
+//
+// `ret` is how a closure body settles: a def body answers a `Term`, a closure
+// body answers a `Step` (`zig_step`), so the leftover term is printed by the
+// caller's rule instead of the def's `return`. null is the def body.
 function zig_func(sc: Scope, tm: HTerm, ty0: HTerm | null, args: string[],
-  lc: ZigLoop | null, out: string[]): void {
+  lc: ZigLoop | null, out: string[],
+  ret: ((sc: Scope, x: HTerm, ty: HTerm | null) => string) | null = null): void {
   const [x, ty] = ty_peel(tm, ty0);
+  const tail = (x: HTerm, ty: HTerm | null): string => ret === null
+    ? `return ${zig_expr(sc, x, ty)};` : ret(sc, x, ty);
   if (mat_head(x)) {
     if (args.length === 0) {
-      die("the zig target does not handle a match with no scrutinee slot yet [def " + sc.seg.def + " ty " + (ty === null ? "null" : Bend.term_show(Bend.term_lower(ty), -1, [], FL.file)) + " term " + Bend.term_show(Bend.term_lower(x), -1, [], FL.file) + "]");
+      die("the zig target does not handle a match with no scrutinee slot yet");
     }
-    return zig_match(sc, x, ty, args, lc, out);
+    return zig_match(sc, x, ty, args, lc, out, ret);
   }
   if (args.length === 0 && fun_live(x, ty)) {
-    return void out.push(`return ${zig_expr(sc, x, ty)};`);
+    return void out.push(tail(x, ty));
   }
   if (x.$ === "Lam") {
     const all = ty_all(ty);
@@ -3904,22 +3984,22 @@ function zig_func(sc: Scope, tm: HTerm, ty0: HTerm | null, args: string[],
       // binds the same binder to `null`; the unit Term is the Zig spelling of
       // that, and it compiles if the body ever mentions the name.
       FL.names.set(o.ps[0].i, "Term{ .unit = {} }");
-      return zig_func(sc, o.b, all.B(o.ps[0]), rest, lc, out);
+      return zig_func(sc, o.b, all.B(o.ps[0]), rest, lc, out, ret);
     }
     if (k !== e) {
       // The arm's own name for its first slot: `const k = e;` ALIASES the
       // value, it does not copy it, so the alias itself is `e`'s one owner.
       if (uses === 0) {
-        return zig_func(sc, o.b, all.B(o.ps[0]), rest, lc, out);
+        return zig_func(sc, o.b, all.B(o.ps[0]), rest, lc, out, ret);
       }
       out.push(`const ${k} = ${e};`);
     }
     out.push(...zig_dup(k, uses));
-    return zig_func(sc, o.b, all.B(o.ps[0]), rest, lc, out);
+    return zig_func(sc, o.b, all.B(o.ps[0]), rest, lc, out, ret);
   }
   if (x.$ === "Let" || args.length > 0) {
     return zig_func(sc, x.$ === "Let" ? zig_open(sc, x, out)
-      : term_eta(x, ty!, 1), ty, args, lc, out);
+      : term_eta(x, ty!, 1), ty, args, lc, out, ret);
   }
   const ck = term_spine(x);
   if (ck.k !== null) {
@@ -3936,7 +4016,7 @@ function zig_func(sc: Scope, tm: HTerm, ty0: HTerm | null, args: string[],
     }
     return void out.push("continue;");
   }
-  out.push(`return ${zig_expr(sc, x, ty)};`);
+  out.push(tail(x, ty));
 }
 
 // zig_match prints a Mat as a switch on the scrutinee's tag, one arm per case,
@@ -3944,7 +4024,8 @@ function zig_func(sc: Scope, tm: HTerm, ty0: HTerm | null, args: string[],
 // as in js_match. Each arm is walked in tail position, so an arm that tail
 // calls inside the loop continues it instead of returning.
 function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
-  lc: ZigLoop | null, out: string[]): void {
+  lc: ZigLoop | null, out: string[],
+  ret: ((sc: Scope, x: HTerm, ty: HTerm | null) => string) | null = null): void {
   if (x.$ === "Efq") {
     return void out.push("unreachable;");
   }
@@ -3976,7 +4057,7 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
     // makes every binder in the def distinct, whether it comes from a Let,
     // a Lam slot or a Ctr arm.
     const fx = sc;
-    zig_func(fx, h, null, [...fs, ...rest], lc, lines);
+    zig_func(fx, h, null, [...fs, ...rest], lc, lines, ret);
     const body = lines.join("\n");
     return [...pre(body), body].join("\n");
   };
