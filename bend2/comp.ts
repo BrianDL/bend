@@ -3365,10 +3365,18 @@ function zig_tag(k: Name): number {
 // Effects, tier 1
 // ---------------
 
-// The effects that need no operating system. Each one is a host import:
-// a `wasm32-freestanding` module has no imports unless it declares them, so
-// `zig_lib` prints an `extern "env"` declaration for each and the host running
-// the wasm supplies the body (`tools/run_zig_wasm.mjs`).
+// The effects that need no operating system. Each one is COMPILED IN: its
+// source lives in `bend2/effs/<name>.zig` and `zig_eff_prelude()` reads it and
+// concatenates it into the emitted module, exactly the way the C lane
+// concatenates `effs/<name>.c`. A program that uses only these effects builds
+// and runs with NO `host.c` — `zig build-exe p.zig` with no host file at all.
+//
+// The `wasm32-freestanding` class still needs a host for the four things a
+// module without an OS cannot do itself (write, entropy, a clock, argv), so
+// each of those implementations declares its OWN `env` import (`@extern`) in
+// the freestanding branch of its own file. The import names and shapes are the
+// ones `tools/run_zig_wasm.mjs` already supplies, so the host contract is
+// unchanged; the native branch of the same file needs no import at all.
 //
 // The call is emitted eagerly at the Bend call site, in place of the partial
 // application the JS lane builds: there is no IO runtime on the far side of a
@@ -3376,9 +3384,10 @@ function zig_tag(k: Name): number {
 // benchmark's `main` ends in exactly one of these, which is what makes that
 // sound here.
 //
-// `IO.now` and `IO.args` are the two tier-2 effects that need a host but no
-// OS: `runtime.zig` already implements both against `extern "env"` imports,
-// so binding them here is what lets the emitter stop refusing them.
+// `heap.check` is not a tier-1 IO effect: it is a per-test foreign def whose C
+// body only REPORTS (see `effs/heap_check.zig`). Binding it here is what lets
+// those tests run on this lane at all, and reporting rather than freeing is what
+// keeps the value the caller still holds alive.
 const ZIG_EFF: Record<Name, string> = Object.setPrototypeOf({
   "IO.print": "io_print_term",
   "IO.print_err": "io_print_err_term",
@@ -3386,6 +3395,7 @@ const ZIG_EFF: Record<Name, string> = Object.setPrototypeOf({
   "IO.random_u32": "io_random_u32_term",
   "IO.now": "io_now_term",
   "IO.args": "io_args_eff",
+  "heap.check": "io_heap_check_term",
 }, null);
 
 // Everything else in `bend2/effs/` needs an operating system: files, clocks,
@@ -3395,9 +3405,12 @@ function zig_tier2(k: Name): never {
   return die(`${Bend.name_key(k)} needs the native (cpu) tier`);
 }
 
-// The declarations and thunks `zig_lib` prints ahead of the program. The
-// pointer/length shape keeps the ABI free of Zig types: the host reads a
-// `Uint8Array` view over the wasm memory and decodes it as UTF-8.
+// The effect sources `zig_lib` prints ahead of the program, concatenated the
+// way the C lane concatenates `effs/<name>.c`: every one of them is a
+// definition in the module, not an `extern "env"` declaration, so the module
+// links on its own. The pointer/length shape they take keeps the ABI free of
+// Zig types: a host reads a `Uint8Array` view over the wasm memory and decodes
+// it as UTF-8.
 function zig_eff_prelude(): string {
   // The two `String` constructor tags, which `io_bytes` needs to walk the
   // `SNil`/`SCon` chain the emitter builds for a computed String (MB-11).
@@ -3409,28 +3422,35 @@ function zig_eff_prelude(): string {
   // them; this thunk bakes them in so the `ZIG_EFF` entry is a plain call.
   const nil = zig_tag("Nil");
   const con = zig_tag("Con");
-  // `IO.print` is the one tier-1 effect that is COMPILED IN rather than
-  // imported, the way `effs/print.c` is concatenated into a C program: the
-  // implementation is read here and emitted below, so `io_print` is a
-  // definition in the module and a program that only prints links and runs
-  // with no `host.c`. The freestanding branch of that implementation declares
-  // its own `env.io_print` import (`@extern`), so the wasm host contract —
-  // pointer/length, `tools/run_zig_wasm.mjs` — is unchanged. The remaining
-  // tier-1 effects stay `extern "env"`: they are the next issues, one each.
-  const print = fs.readFileSync(new URL("./effs/print.zig", import.meta.url),
-    "utf8").trimEnd();
+  // `IO.random_u32` answers a `Result`, not a bare `U32` (`base.bend` says
+  // `IO(Result<&1, &1, U32 & String, U32>)`), so its thunk builds the book's
+  // success constructor. `effs/random_u32.c` wraps its word in `io_res`, which
+  // is `Done` when the syscall succeeded; the Zig lane's entropy source has no
+  // error return at all (`std.Io.random` panics on a host with none, and the
+  // freestanding import has no errno to carry), so the arm is always `Done`.
+  // Answering the bare `.u32` made a `match` on the Result read a term that is
+  // neither `Done` nor `Fail` — the Fail arm — so a successful draw printed as
+  // a failure.
+  const done = zig_tag("Done");
+  // One file per effect, in the order the prelude's own comment names them.
+  const eff = (name: string) => fs.readFileSync(
+    new URL(`./effs/${name}.zig`, import.meta.url), "utf8").trimEnd();
+  const sources = ["print", "print_err", "write", "random_u32", "now",
+    "args", "heap_check"].map(eff).join("\n\n");
   return `// Effects
 // =======
 //
-// A freestanding module has no imports unless it declares them. The host
-// supplies these three under the \`env\` module; see tools/run_zig_wasm.mjs.
-// 'io_print' is not one of them: its implementation follows, concatenated the
-// way the C lane concatenates 'effs/print.c'.
-extern "env" fn io_print_err(ptr: [*]const u8, len: usize) void;
-extern "env" fn io_write(ptr: [*]const u8, len: usize) void;
-extern "env" fn io_random_u32() u32;
+// Every effect that needs no operating system is a DEFINITION in this module:
+// the sources above were concatenated here, the way the C lane concatenates
+// 'effs/<name>.c'. A freestanding module has no imports unless it declares
+// them, so the six that need a host under 'wasm32-freestanding' (a writer for
+// each stream, an entropy source, a clock and argv) declare their own 'env'
+// import inside the freestanding branch of their own file; see
+// tools/run_zig_wasm.mjs. Nothing
+// here is a bare 'extern "env" fn' any more, so a native build needs no
+// 'host.c'.
 
-${print}
+${sources}
 
 const io_nl = [1]u8{'\\n'};
 
@@ -3459,7 +3479,7 @@ fn io_write_term(t: Term) Term {
 }
 
 fn io_random_u32_term() Term {
-    return Term{ .u32 = io_random_u32() };
+    return zig_ctrn(${done}, &.{.{ .u32 = io_random_u32() }});
 }
 
 fn io_args_eff() Term {

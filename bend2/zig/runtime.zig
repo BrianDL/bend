@@ -41,12 +41,12 @@
 //!     import: `bend2/effs/print.zig` is concatenated into the module by the
 //!     emitter's prelude (see `zig_eff_prelude()`), the way the C lane
 //!     concatenates `effs/print.c`, so a native build needs no host file for
-//!     it. `io_print_err`, `io_write` and `io_random_u32` are still host
-//!     imports the emitter declares (`ZIG_EFF_PRELUDE`), and the file, socket,
-//!     process and thread effects
-//!     need an operating system this target does not have. The two tier-2
-//!     effects that need a host but no OS — `IO.now` and `IO.args` — are
-//!     host imports HERE, unwired; see "Tier-2 effects" below.
+//!     it. `io_print_err`, `io_write`, `io_random_u32`, `IO.now` and `IO.args`
+//!     are compiled in the same way, from
+//!     `bend2/effs/{print_err,write,random_u32,now,args}.zig`: each declares its
+//!     OWN host import for the `wasm32-freestanding` class, so a native build
+//!     needs no `host.c` for any of them either. The file, socket, process and
+//!     thread effects need an operating system this target does not have.
 //!   * `array_new` / `array_node` / `array_swap` allocation — the arena belongs
 //!     to the emitter; this file only has the arithmetic and the checks.
 //!   * `str_out` / `str_in` — JS's packed-Char replacement of lone surrogates
@@ -267,10 +267,12 @@ pub fn run_clo(f: Term, x: Term) Step {
 /// is written to the host's stderr lane before the trap.
 ///
 /// `env.io_print_err` is reached through `@extern` rather than a top-level
-/// `extern "env" fn io_print_err`, because the emitter's prelude already
-/// declares that name in the same file (a second declaration is a duplicate)
-/// and because this file must still link as a native `zig test` root, where
-/// `std.debug.defaultPanic` does have a writer.
+/// `extern "env" fn io_print_err`, because this file must still link as a
+/// native `zig test` root, where `std.debug.defaultPanic` does have a writer,
+/// and because the emitted module DEFINES `io_print_err` (from
+/// `bend2/effs/print_err.zig`, whose freestanding branch imports the same `env`
+/// symbol): the `library_name` keeps this reference the IMPORT rather than a
+/// call of that definition.
 var panic_nl: [1]u8 = .{'\n'};
 
 fn panic_with_text(msg: []const u8, first_trace_addr: ?usize) noreturn {
@@ -1985,32 +1987,16 @@ pub fn io_bytes(sink: *const fn ([*]const u8, usize) callconv(.c) void, t: Term,
 // Tier-2 effects
 // --------------
 
-// Two effects need a host but no operating system: a clock, and the program's
-// arguments. `wasm32-freestanding` has neither — no clock and no argv — so both
-// are `extern "env"` imports, exactly like `io_print_err` and
-// `io_random_u32` in the emitter's effect prelude: the host running the module
-// supplies the body (`tools/run_zig_wasm.mjs`).
+// Two effects need a clock and a program's arguments, which a freestanding
+// module does not have. They are COMPILED IN like `io_print`: their sources are
+// `bend2/effs/now.zig` and `bend2/effs/args.zig`, concatenated into the module
+// by the emitter's prelude, and each one declares its own host import for the
+// `wasm32-freestanding` class the way `effs/print.zig` declares `env.io_print`.
+// A native build therefore needs no `host.c` for either.
 //
-// NEITHER IS WIRED YET. `ZIG_EFF` has no entry for either, so no emitted module
-// references `io_now_term`/`io_args_term`, and a `wasm32` module's import
-// section carries an import only for a function it actually calls. An unwired
-// module is therefore byte-for-byte the module it was before these were added,
-// and the host object may supply both whether or not a module asks for them.
-
-/// `IO.now`: milliseconds from the host's monotonic clock. A `u64` return is
-/// an `i64` on the wire, so a JS host must answer a `BigInt`.
-extern "env" fn io_now_ms() u64;
-
-/// `IO.args`: the program's arguments, NUL-separated UTF-8, written by the
-/// host into `buf`. The return is the TOTAL length of the blob, so a call with
-/// `cap` 0 reports the size without writing and the runtime allocates exactly
-/// once.
-///
-/// The blob is `argv[0]\0argv[1]\0…\0argv[n-1]` with no trailing NUL, and
-/// `argv[0]` is the program as invoked: the C lane's `io_argv` order and the JS
-/// lane's `cli_args` order. A NUL cannot occur inside an argument, which is
-/// what makes the separator unambiguous.
-extern "env" fn io_args_blob(buf: [*]u8, cap: usize) usize;
+// What stays HERE is the term-shaping half, which is the half a test can check
+// without a host: a millisecond stamp as a `Term`, and a NUL-separated blob as
+// a `List<String>`.
 
 /// A host millisecond stamp as `IO.now` answers it: a Nat.
 ///
@@ -2019,42 +2005,6 @@ extern "env" fn io_args_blob(buf: [*]u8, cap: usize) usize;
 /// the same bare cast, and `Math.floor(performance.now())` is the JS lane's.
 fn io_now_at(ms: u64) Term {
     return .{ .nat = ms };
-}
-
-/// `IO.now` as the emitter calls it: the host's clock as a `Term`. It takes no
-/// arguments, so wiring it is one `ZIG_EFF` entry and no prelude change
-/// (`"IO.now": "io_now_term"`).
-///
-/// The stamp is passed through unchanged. `RuntimeJs` answers a `Number` and
-/// the C lane a `Term` cast from `io_tick() / 1000000`, so milliseconds is the
-/// unit both lanes agree on, not seconds and not a tick count.
-pub fn io_now_term() Term {
-    return io_now_at(io_now_ms());
-}
-
-/// Storage for the size-only call: the host writes nothing when `cap` is 0, but
-/// the ABI still wants a real pointer into the module's memory.
-var io_args_probe: [1]u8 = undefined;
-
-/// The argument blob the host wrote, in a PINNED heap block (see `show_buf`).
-/// The `.str` heads `io_args_from` builds borrow it, and a `Term.str` can be
-/// stored and read after the effect that produced it — including across a heap
-/// release beside it — so the bytes live to the end of the entry, where
-/// `zig_entry`'s reset reclaims them. A host that supplies nothing (a `0`-length
-/// blob) answers the empty slice: the documented empty default, not a trap.
-fn io_args_all() []const u8 {
-    const need = io_args_blob(&io_args_probe, 0);
-    if (need == 0) return &.{};
-    const cells = (need + @sizeOf(Term) - 1) / @sizeOf(Term);
-    const block = arena().alloc_pinned(cells) catch {
-        arena().fail(ERR_HEAP);
-        @panic(ERR_HEAP);
-    };
-    const buf = std.mem.sliceAsBytes(block);
-    // A host that wrote fewer bytes than it announced still cannot make this
-    // read past the block: the slice is clamped to what was allocated.
-    const got = io_args_blob(buf.ptr, need);
-    return buf[0..@min(got, need)];
 }
 
 /// A NUL-separated blob as the `List<String>` `IO.args` answers: one `Con` per
@@ -2085,23 +2035,6 @@ fn io_args_from(blob: []const u8, nil_tag: u32, con_tag: u32) Term {
         }
         end = sep.?;
     }
-}
-
-/// `IO.args` as the emitter calls it: the host's arguments as a
-/// `List<String>`.
-///
-/// It needs the book's `Nil`/`Con` tags, which is the one thing a `ZIG_EFF`
-/// entry cannot pass: the entry is called with the arguments the Bend call
-/// site applied, and `IO.args()` applies none. Wiring it therefore needs a
-/// two-line prelude thunk that bakes the tags in, exactly as `io_print_term`
-/// bakes `s0`/`scon` into `io_bytes`:
-///
-///     fn io_args_term() Term { return io_args_of(${nil}, ${con}); }
-///
-/// `nil` and `con` are `zig_tag("Nil")` and `zig_tag("Con")`, and the entry is
-/// then `"IO.args": "io_args_term"`. Nothing else in this file changes.
-pub fn io_args_term(nil_tag: u32, con_tag: u32) Term {
-    return io_args_from(io_args_all(), nil_tag, con_tag);
 }
 
 /// A value the exported `u32` exit code cannot carry is a fail-stop at the
@@ -3366,12 +3299,11 @@ test "io_bytes prints a String, a cons-chain String, and names anything else" {
 // Tier-2 effects
 // --------------
 //
-// Both effects reach a host through an `extern "env"` import, which a native
-// `zig test` binary cannot link: the test calls the pure half (`io_now_at`,
-// `io_args_from`) with the value a stub host would return, which is the whole
-// of what the effect adds. The wrappers that call the import are covered by
-// compiling a module for `wasm32-freestanding` and running it under
-// `tools/run_zig_wasm.mjs`, where the host is real.
+// Both effects get their input from `bend2/effs/now.zig` and
+// `bend2/effs/args.zig`: each declares the `env` import for a freestanding
+// module and reads the native clock / the kernel's own argv otherwise. The test
+// here calls the pure half (`io_now_at`, `io_args_from`) with the value that
+// source answers, which is the whole of what the effect adds.
 
 test "io_now_term answers a host millisecond stamp as a Nat" {
     // The stub host value: a monotonic clock a little past the epoch.
