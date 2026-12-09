@@ -3531,8 +3531,8 @@ fn bend_put_uhex(x: u32) void {
     bend_put("}");
 }
 
-/// A String as `String.quote` spells it: the escapes base.bend names, then the
-/// character raw, and `\\u{hex}` for a control or DEL. A byte past ASCII is a
+/// A String as String.quote spells it: the escapes base.bend names, then the
+/// character raw, and \\u{hex} for a control or DEL. A byte past ASCII is a
 /// scalar this lane already holds as UTF-8, so it goes through unchanged.
 fn bend_put_quoted(s: []const u8) void {
     bend_put("\\\"");
@@ -3591,7 +3591,7 @@ fn bend_show(t: Term) void {
                 bend_put("}");
             }
         },
-        // A function has no printed form on any lane (`main_pure` refuses it),
+        // A function has no printed form on any lane (main_pure refuses it),
         // so this is a named fail-stop, never a plausible-looking text.
         .clo => @panic("bend: main's value is a function, which has no printed form"),
     }
