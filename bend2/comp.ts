@@ -3396,10 +3396,27 @@ const ZIG_EFF: Record<Name, string> = Object.setPrototypeOf({
   "IO.now": "io_now_term",
   "IO.args": "io_args_eff",
   "heap.check": "io_heap_check_term",
+  "IO.sleep": "io_sleep_term",
+  "IO.thread_count": "io_thread_count_term",
+  "File.open": "io_file_open_term",
+  "File.open_bytes": "io_file_open_bytes_term",
+  "File.close": "io_file_close_term",
+  "File.read": "io_file_read_term",
+  "File.read_bytes": "io_file_read_bytes_term",
+  "File.read_at": "io_file_read_at_term",
+  "File.write": "io_file_write_term",
+  "File.write_bytes": "io_file_write_bytes_term",
+  "File.write_at": "io_file_write_at_term",
+  "File.size": "io_file_size_term",
+  "Socket.close": "io_socket_close_term",
+  "Listener.close": "io_listener_close_term",
 }, null);
 
-// Everything else in `bend2/effs/` needs an operating system: files, clocks,
-// sockets, processes, threads. Phase 8, and named rather than called
+// Everything else in `bend2/effs/` needs an operating system this lane has no
+// shape for YET: the socket operations that wait (a blocking `poll` is the only
+// thing this single-threaded module can do with them), `IO.spawn`/`Chan`, which
+// need a heap two threads can share, and `File.read_line`, whose buffer the C
+// lane threads through read, write and close. Named rather than called
 // "unsupported" so the message says which tier it does run on.
 function zig_tier2(k: Name): never {
   return die(`${Bend.name_key(k)} needs the native (cpu) tier`);
@@ -3432,11 +3449,21 @@ function zig_eff_prelude(): string {
   // neither `Done` nor `Fail` — the Fail arm — so a successful draw printed as
   // a failure.
   const done = zig_tag("Done");
-  // One file per effect, in the order the prelude's own comment names them.
+  // The rest of the book's constructors an effect has to build: `Fail` and
+  // `Tuple` are the two halves of a `Result` and of the `(handle, Result)` a
+  // file effect threads through, and `heap.check`'s `Done` is above. They are
+  // named as constants beside the sources rather than threaded through every
+  // thunk, because more than one effect builds them (see `effs/io_err.zig`).
+  const fail = zig_tag("Fail");
+  const tuple = zig_tag("Tuple");
+  // One file per effect, in the order the prelude's own comment names them,
+  // after the shared pieces every operating-system effect needs.
   const eff = (name: string) => fs.readFileSync(
     new URL(`./effs/${name}.zig`, import.meta.url), "utf8").trimEnd();
-  const sources = ["print", "print_err", "write", "random_u32", "now",
-    "args", "heap_check"].map(eff).join("\n\n");
+  const sources = ["io_err", "print", "print_err", "write", "random_u32", "now",
+    "args", "heap_check", "sleep", "thread_count",
+    "file_open", "file_close", "file_read", "file_write", "file_size",
+    "socket_close"].map(eff).join("\n\n");
   return `// Effects
 // =======
 //
@@ -3451,6 +3478,16 @@ function zig_eff_prelude(): string {
 // 'host.c'.
 
 ${sources}
+
+// The book's constructor tags, which only the emitter knows: the two a String
+// uses, the two a List uses, and the three a Result and its fields use.
+const io_tag_snil: u32 = ${s0};
+const io_tag_scon: u32 = ${scon};
+const io_tag_nil: u32 = ${nil};
+const io_tag_con: u32 = ${con};
+const io_tag_done: u32 = ${done};
+const io_tag_fail: u32 = ${fail};
+const io_tag_tuple: u32 = ${tuple};
 
 const io_nl = [1]u8{'\\n'};
 
