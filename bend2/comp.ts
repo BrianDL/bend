@@ -4319,6 +4319,43 @@ function zig_def(k: Name, def: Bend.Def): string {
     `${zig_lines(decls.join("\n"), 4)}${pcv}\n    while (true) {\n${inner}\n    }`);
 }
 
+// The entry contract, in the two shapes the `u32` exit code forces.
+//
+// A pure `main` answers a VALUE, and the wasm ABI can carry only a `u32`. A
+// word (`U32`, `Nat`, `F32`) and a `Char` are that value: the entry narrows
+// it and both the wasm host and the `.mjs` export see the same number. Every
+// other value — a constructor, a record, a `String` — is PRINTED by the entry
+// instead, exactly as the C and JS lanes print it, and the entry then answers
+// `Unit`, i.e. the exit code 0. `entry_word` is the first set, so
+// `entry_abi` is the second: the values whose exit code is a constant.
+function entry_word(book: Bend.Book): boolean {
+  const t = book.tlds.main;
+  const k = t?.$ === "Def" ? ty_adt(ty_wnf(t.T))?.k : null;
+  return k === "U32" || k === "Nat" || k === "F32" || k === "Char";
+}
+
+// A pure `main` is a `def main()` whose type is not an `IO` action and takes
+// no runtime argument — the same shape `main_pure` prints and the refusal
+// below names. `main` is absent from a book `main_pure` already rewrote.
+function entry_pure(book: Bend.Book): boolean {
+  const t = book.tlds.main;
+  return t?.$ === "Def" && io_type(book) === null
+    && Bend.tele_unbind(book, t.T).doms.length === 0;
+}
+
+function entry_abi(book: Bend.Book): boolean {
+  return entry_pure(book) && !entry_word(book);
+}
+
+// The printed half of `entry_abi`: `io_bytes` walks a `String` (and the entry
+// prints it as it stands), so only a value `io_bytes` cannot walk needs the
+// `main.show` walker `main_pure` builds.
+function entry_show(book: Bend.Book): boolean {
+  const t = book.tlds.main;
+  const k = t?.$ === "Def" ? ty_adt(ty_wnf(t.T))?.k : null;
+  return entry_abi(book) && k !== "String";
+}
+
 // zig_lib prints the runtime first, then every live def, then a wasm entry
 // that returns the main def's value as a u32. The runtime is read from its
 // file at emit time, so the output is one self-contained source file.
@@ -4329,11 +4366,18 @@ function zig_def(k: Name, def: Bend.Def): string {
 // and one that leaves it is an ordinary call. A closure application in a def
 // needs no wrapper either: zig_expr runs it to a value with `run_val`, so the
 // def still returns a Term and the trampoline is entered and left inside it.
-export function zig_lib(book: Bend.Book): string {
-  FL = file_new(book, "zig");
+export function zig_lib(book0: Bend.Book): string {
+  FL = file_new(book0, "zig");
   if (FL.tgt !== "zig") {
     die("zig_lib must emit the zig target");
   }
+  // A pure main whose value `io_bytes` cannot walk is printed by the
+  // `main.show` walker `main_pure` builds — the printer the C and JS lanes
+  // already use — so the `#|` text is the same on all three lanes instead of
+  // the `io_bytes on a value that is not a String` trap. `main_pure` returns
+  // its own book, so the emit below runs on that one.
+  const book = entry_show(book0) ? main_pure(book0) : book0;
+  FL = file_new(book, "zig");
   file_book(["main"]);
   ZIG_UID = 0;
   ZIG_BLK = 0;
@@ -4459,10 +4503,22 @@ export function js_lib(book: Bend.Book, mod = false): string {
   }
   const effs = [...FL.effs.values()]
     .map(([m, src]) => `(() => {\n${c_ids(src, m)}\n})();\n\n`).join("");
+  const abi = outs !== null && entry_abi(book);
   const lib = outs === null ? "" : `export default {\n${outs.map((k) => {
     const { live, lays } = fun_of(k);
     const ps = live.map((_, i) => "a" + i);
     const xs = live.map(([, , A], i) => host(A, ps[i], false));
+    // A pure `main` whose value the exit code cannot carry is printed by the
+    // entry and answered as the exit code 0, so the module's `main` answers 0
+    // too — that is the same value the wasm ABI's `main` returns for the same
+    // source. The `#|` text itself is the `.js` lane's, which prints through
+    // `main_pure`. Answering the raw value here (a `String`, a tuple object)
+    // made the wasm lane and the module lane disagree.
+    if (k === "main" && abi) {
+      return `  ${js_key(k)}run_lib((${ps}) => {\n`
+        + `    run_loop(${name_id("$", k)}(${xs}));\n    return 0;\n  }, ${
+          lays.length}),`;
+    }
     return `  ${js_key(k)}run_lib((${ps}) => ${host(tele_unbind(
       tld_of(k).T).ret, `run_loop(${name_id("$", k)}(${xs}))`, true)
     }, ${lays.length}),`;
