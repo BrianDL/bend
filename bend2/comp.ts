@@ -359,8 +359,12 @@ Object.assign(OPERATIONS, {
   "U32.cmp": { ...OPERATIONS["U32.cmp"],
     ZIG: "u32_cmp_term($0, $1, $L, $E, $G)" },
   // `31 - clz(x | 1)`, the C lane's formula: log2 of zero is 0, not a trap.
+  // `U32.log2` returns a NAT, not a U32, so the answer must be a `.nat` term:
+  // `zig_u32t` built a `.u32`, and `Nat.show` then read `.nat` off a union
+  // whose upper word is not part of the u32 payload — ~4.7e15 of stack
+  // garbage (`native_numeric_boundaries`).
   "U32.log2": { ...OPERATIONS["U32.log2"],
-    ZIG: "zig_u32t(31 - @as(u32, @clz(zig_u32($0) | 1)))" },
+    ZIG: "zig_natt(31 - @as(u64, @clz(zig_u32($0) | 1)))" },
 });
 
 // `Array` is a heap slice in this lane (`Term.arr`), so every op is ONE
