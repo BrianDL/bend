@@ -326,14 +326,26 @@ pub const HEAP_MAX_CELLS: usize = HEAP_MAX_FIELDS + 1;
 /// is still allocated and released, and simply kept to the end of the entry.
 pub const HEAP_MAX_RECYCLE: usize = 4096;
 
-/// The cells a program's heap holds. `Term` is 24 bytes, so this is 1.5 MiB of
-/// static, zero-filled memory — no `page_allocator`, no `mmap`, no host, which
-/// is the only kind of backing a `wasm32-freestanding` module can have.
+/// The cells a program's heap holds. `Term` is 16 bytes on `wasm32`, so this
+/// is 8 MiB of static, zero-filled memory — no `page_allocator`, no `mmap`, no
+/// host, which is the only kind of backing a `wasm32-freestanding` module can
+/// have. Measured: the emitted module's linear memory is 9568256 bytes (146
+/// wasm pages), heap plus `owned` plus the free lists plus the 1 MiB stack.
 ///
 /// It is a heap, not a bump arena: `merkle` and `queens` each allocate far more
 /// cells over a run than fit here at once, and they fit because cells come
 /// back. A never-free arena sized for them would be hundreds of megabytes.
-pub const HEAP_CELLS: usize = 1 << 16;
+///
+/// It is 1 << 19 rather than 1 << 16 because a `String` is a cons cell per
+/// Char: MEASURED on `f32_read_long_invalid`, a chain built by
+/// `SCon{digit, acc}` costs THREE cells (48 bytes) per Char — the node's two
+/// fields plus its reference-count header, with the shared `Chr` amortised —
+/// so its 100000-digit input needs 300000 cells and died at 21846 digits
+/// against 65536. This is a representation being FITTED, not a leak being
+/// hidden: the same test's peak is the size of its String, and the entry reset
+/// still returns every cell (no test's `live` grew). 1 << 19 cells covers a
+/// 174000-Char chain with the working set on top.
+pub const HEAP_CELLS: usize = 1 << 19;
 
 const NONE: usize = std.math.maxInt(usize);
 
