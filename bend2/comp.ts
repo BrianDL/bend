@@ -4232,6 +4232,21 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
       + `${branch("ALeaf", [`array_leaf_item(${s})`])}\n} else {\n`
       + `${branch("ANode", [`array_low(${s})`, `array_high(${s})`])}\n}`);
   }
+  // A `String` has TWO shapes in this lane: the `SNil`/`SCon` chain the emitter
+  // builds for a computed String, and a `.str` — a literal that did not
+  // desugar, a host edge, or a `show` result. The switch below reads
+  // `.ctr.tag`, which a `.str` does not have, so a String scrutinee is turned
+  // into the chain FIRST by `str_chain_term`. That helper hands a value that
+  // already IS a chain straight back, so the one owner this local holds still
+  // moves to the release below and the arm lifts the same cells; a fresh chain
+  // from a `.str` is reclaimed by the entry reset (nothing can read it after
+  // the entry ends). Without this the arms matched the union's zeroed payload:
+  // `string_algorithms` answered 2 instead of 4.
+  const str = adt.k === "String" ? `${s}_ch` : s;
+  if (str !== s) {
+    out.push(`const ${str} = str_chain_term(${s}, ${zig_tag("SNil")}, `
+      + `${zig_tag("SCon")}, ${zig_tag("Chr")});`);
+  }
   // A default arm's body is the continuation APPLIED to the scrutinee, so it
   // takes the scrutinee as its first slot: the C lane hands it `u` and the JS
   // lane hands it `s`. Passing no slot left the arm's own binders one place to
@@ -4246,16 +4261,16 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
       const [w, nf] = tail(h);
       return nf === 0
         ? `    else => {\n${zig_lines(arm(w, [], () => [`heap_release(${s});`]), 8)}\n    },`
-        : `    else => {\n${zig_lines(arm(w, [s]), 8)}\n    },`;
+        : `    else => {\n${zig_lines(arm(w, [str]), 8)}\n    },`;
     }
     const n = ctr_live(FL.book.ctrs[k]).length;
-    const fs = [...Array(n).keys()].map((j) => `${s}_f${j}`);
-    return `    ${zig_tag(k)} => {\n${zig_lines(arm(h, fs, (body) => lift(h, body, s, fs)), 8)}\n    },`;
+    const fs = [...Array(n).keys()].map((j) => `${str}_f${j}`);
+    return `    ${zig_tag(k)} => {\n${zig_lines(arm(h, fs, (body) => lift(h, body, str, fs)), 8)}\n    },`;
   });
   if (arms.every(([k]) => k !== "" && k !== "_")) {
     prongs.push("    else => unreachable,");
   }
-  out.push(`switch (${s}.ctr.tag) {\n${prongs.join("\n")}\n}`);
+  out.push(`switch (${str}.ctr.tag) {\n${prongs.join("\n")}\n}`);
 }
 
 // zig_region wraps a def in the `__body`/outer pair. It used to open an Array
