@@ -3619,9 +3619,17 @@ function zig_lam(sc: Scope, x: Of<"Lam">, ty0: HTerm | null): string {
       FL.names.set(i, v);
     }
   }
+  // The argument slot holds the caller's ONE owner, and every use of it in
+  // the body spends one, exactly as `zig_func`'s Lam slot does: a body that
+  // names `x` twice (the `+s` of `IO.pure` is this slot in CPS) needs a second
+  // owner, or the first use's release frees the block the second use reads.
+  // A body that never names it keeps the owner instead of handing it back
+  // (`_ = x;`), which is a leak the entry reset reclaims, never a use-after-
+  // free.
+  const xuses = rest_use([o.b], o.ps[0]);
   const fn = [caps.length === 0 ? "    _ = env;"
     : "    const e: [*]const Term = @ptrCast(@alignCast(env));",
-  ...rest_use([o.b], o.ps[0]) === 0 ? ["    _ = x;"] : [],
+  ...xuses === 0 ? ["    _ = x;"] : zig_dup("x", xuses),
   ...caps.map((_, j) => `    const ${en[j]} = e[${j}];`),
   zig_lines(body, 4)].join("\n");
   ZIG_CLOS.push(`fn ${F}(env: *anyopaque, x: Term) anyerror!Step {\n${fn}\n}`);
