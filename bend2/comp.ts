@@ -3873,6 +3873,39 @@ function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
   }
 }
 
+// zig_intr fills an intrinsic's ZIG text. That text is an EXPRESSION, and a
+// `$0` written twice runs its argument's expression — and maybe its
+// allocation, and its release — twice. `Nat.sub` is the shape that bites:
+// `zig_natt(if (zig_nat($0) < zig_nat($1)) 0 else zig_nat($0) - zig_nat($1))`
+// writes `$0` twice, so `Nat.sub(List.length(xs), 1n)` emitted
+// `bend_List_length(xs)` in BOTH the test and the branch. `List.length`
+// RELEASES the list it is handed (a Bend value is linear, `zig_match` spends
+// its scrutinee), so the one owner was spent twice and the heap latched
+// `ERR_DOUBLE_FREE` on `list_rebox_sum`. A use count taken from the TERM —
+// which is what `rest_use`/`zig_dup` count, and rightly so, because two arms of
+// one match are one use — cannot see the second mention, so the fix belongs
+// here: a placeholder the text mentions more than once is bound ONCE to a
+// `blk:` local and the local is read instead. The argument is then evaluated
+// exactly as often as its term has uses, which is one, and a read of a local
+// spends nothing. `Array`'s ops are one runtime call for the same reason (see
+// the `Array` table); this makes the rule hold for every op, not just those.
+function zig_intr(z: string, xs: string[]): string {
+  const reps = xs.map((_, i) => i).filter((i) =>
+    (z.match(new RegExp("\\$" + String(i), "g")) ?? []).length > 1);
+  if (reps.length === 0) {
+    return tpl(z, xs);
+  }
+  const lab = "blk" + String(ZIG_BLK++);
+  const ns = xs.slice();
+  const lines = reps.map((i) => {
+    const n = `${lab}_a${i}`;
+    ns[i] = n;
+    return `const ${n} = ${zig_nest(xs[i], 4)};`;
+  });
+  lines.push(`break :${lab} ${zig_nest(tpl(z, ns), 4)};`);
+  return `${lab}: {\n${zig_lines(lines.join("\n"), 4)}\n}`;
+}
+
 // zig_call is a direct call. A def in a tail cycle takes its cycle's widest
 // arity, one slot per loop variable as js_def gives one per $i, so a call to a
 // narrower def in the same cycle pads with a unit.
@@ -3893,7 +3926,7 @@ function zig_call(sc: Scope, k: Name, args: HTerm[]): string {
     // three `Cmp` constructors and `$M`/`$O` are `Some`/`None`, the two a
     // `Maybe` needs: a `Cmp` and a `Maybe` are ordinary ADTs here, so an
     // intrinsic that answers one has to build a `.ctr` with the book's tag.
-    return tpl(z, xs).replaceAll("$T", String(zig_tag("True")))
+    return zig_intr(z, xs).replaceAll("$T", String(zig_tag("True")))
       .replaceAll("$F", String(zig_tag("False")))
       .replaceAll("$S", String(zig_tag("Tuple")))
       .replaceAll("$N", String(zig_tag("SNil")))
