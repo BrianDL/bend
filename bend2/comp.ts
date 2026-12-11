@@ -3414,14 +3414,26 @@ const ZIG_EFF: Record<Name, string> = Object.setPrototypeOf({
   "File.size": "io_file_size_term",
   "Socket.close": "io_socket_close_term",
   "Listener.close": "io_listener_close_term",
+  "IO.spawn": "io_spawn_eff",
+  "Chan.new": "io_chan_new_eff",
+  "Chan.send": "io_chan_send_eff",
+  "Chan.recv": "io_chan_recv_eff",
+  "Chan.try_send": "io_chan_try_send_eff",
+  "Chan.try_recv": "io_chan_try_recv_eff",
+  "Chan.close": "io_chan_close_eff",
 }, null);
 
 // Everything else in `bend2/effs/` needs an operating system this lane has no
 // shape for YET: the socket operations that wait (a blocking `poll` is the only
-// thing this single-threaded module can do with them), `IO.spawn`/`Chan`, which
-// need a heap two threads can share, and `File.read_line`, whose buffer the C
-// lane threads through read, write and close. Named rather than called
-// "unsupported" so the message says which tier it does run on.
+// thing this single-threaded module can do with them), and `File.read_line`,
+// whose buffer the C lane threads through read, write and close. Named rather
+// than called "unsupported" so the message says which tier it does run on.
+//
+// `IO.spawn` and the `Chan` family are IN the table above because neither needs
+// a host: `effs/spawn.zig` drives the action with the runtime's own `bend_drive`
+// and `effs/chan.zig` is a row of Terms and a ring. What they do not have is a
+// scheduler to park on, so the channel operations that would block are named
+// fail-stops rather than wrong answers — see `effs/chan.zig`'s header.
 function zig_tier2(k: Name): never {
   return die(`${Bend.name_key(k)} needs the native (cpu) tier`);
 }
@@ -3460,12 +3472,21 @@ function zig_eff_prelude(): string {
   // thunk, because more than one effect builds them (see `effs/io_err.zig`).
   const fail = zig_tag("Fail");
   const tuple = zig_tag("Tuple");
+  // The channel family builds four more of the book's constructors: the
+  // `Unit` a `Chan.close` answers, the `Some`/`None` a receive answers, and the
+  // `Ready`/`Wait` a `try_` answers. Baked in here for the same reason the
+  // seven above are — only the emitter knows a tag.
+  const unit = zig_tag("Unit");
+  const some = zig_tag("Some");
+  const none = zig_tag("None");
+  const ready = zig_tag("Ready");
+  const wait = zig_tag("Wait");
   // One file per effect, in the order the prelude's own comment names them,
   // after the shared pieces every operating-system effect needs.
   const eff = (name: string) => fs.readFileSync(
     new URL(`./effs/${name}.zig`, import.meta.url), "utf8").trimEnd();
   const sources = ["io_err", "print", "print_err", "write", "random_u32", "now",
-    "args", "heap_check", "sleep", "thread_count",
+    "args", "heap_check", "sleep", "thread_count", "spawn", "chan",
     "file_open", "file_close", "file_read", "file_write", "file_size",
     "socket_close"].map(eff).join("\n\n");
   return `// Effects
@@ -3492,6 +3513,11 @@ const io_tag_con: u32 = ${con};
 const io_tag_done: u32 = ${done};
 const io_tag_fail: u32 = ${fail};
 const io_tag_tuple: u32 = ${tuple};
+const io_tag_unit: u32 = ${unit};
+const io_tag_some: u32 = ${some};
+const io_tag_none: u32 = ${none};
+const io_tag_ready: u32 = ${ready};
+const io_tag_wait: u32 = ${wait};
 
 const io_nl = [1]u8{'\\n'};
 
