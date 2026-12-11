@@ -326,14 +326,26 @@ pub const HEAP_MAX_CELLS: usize = HEAP_MAX_FIELDS + 1;
 /// is still allocated and released, and simply kept to the end of the entry.
 pub const HEAP_MAX_RECYCLE: usize = 4096;
 
-/// The cells a program's heap holds. `Term` is 24 bytes, so this is 1.5 MiB of
-/// static, zero-filled memory — no `page_allocator`, no `mmap`, no host, which
-/// is the only kind of backing a `wasm32-freestanding` module can have.
+/// The cells a program's heap holds. `Term` is 16 bytes on `wasm32`, so this
+/// is 8 MiB of static, zero-filled memory — no `page_allocator`, no `mmap`, no
+/// host, which is the only kind of backing a `wasm32-freestanding` module can
+/// have. Measured: the emitted module's linear memory is 9568256 bytes (146
+/// wasm pages), heap plus `owned` plus the free lists plus the 1 MiB stack.
 ///
 /// It is a heap, not a bump arena: `merkle` and `queens` each allocate far more
 /// cells over a run than fit here at once, and they fit because cells come
 /// back. A never-free arena sized for them would be hundreds of megabytes.
-pub const HEAP_CELLS: usize = 1 << 16;
+///
+/// It is 1 << 19 rather than 1 << 16 because a `String` is a cons cell per
+/// Char: MEASURED on `f32_read_long_invalid`, a chain built by
+/// `SCon{digit, acc}` costs THREE cells (48 bytes) per Char — the node's two
+/// fields plus its reference-count header, with the shared `Chr` amortised —
+/// so its 100000-digit input needs 300000 cells and died at 21846 digits
+/// against 65536. This is a representation being FITTED, not a leak being
+/// hidden: the same test's peak is the size of its String, and the entry reset
+/// still returns every cell (no test's `live` grew). 1 << 19 cells covers a
+/// 174000-Char chain with the working set on top.
+pub const HEAP_CELLS: usize = 1 << 19;
 
 const NONE: usize = std.math.maxInt(usize);
 
@@ -1337,35 +1349,49 @@ fn str_push_all(t: Term, first: *?Term, tail: *?[]Term,
 /// `String.append`: `a`'s Chars followed by `b`'s — `base.bend`'s
 /// `SCon{h, String.append(t, b)}`, iteratively.
 ///
-/// The answer is a CHAIN even when an operand is a `.str`, because the String
-/// defs that consume it `match` on it (`SCon{h, t}`) and a Zig match reads
-/// `.ctr.tag`; a `.str` tail would be unreadable there.
+/// The answer is ONE pinned UTF-8 block (a `.str`), not a chain.
 ///
-/// Ownership: `b` is MOVED into the answer (the caller's linear owner), so no
-/// `heap_retain` is needed. `a` is REBUILT rather than relinked — a `String`
-/// here can share cells with another one (a `String.drop` tail does), so
-/// writing through `a`'s spine would corrupt the other owner; the old spine is
-/// left to `zig_entry`'s reset, the documented second rule.
+/// Why: a chain costs 5 cells per Char (`SCon` 3 + `Chr` 2 = 80 bytes), so a
+/// 2^21-Char text is 160 MiB — no wasm module can carry that, and
+/// `string_contains_long` died one-twentieth of the way in. A UTF-8 block is
+/// one byte per Char for ASCII (2 MiB here), and it is also the shape the
+/// other lanes' `String` is.
+///
+/// The match emission converts a String scrutinee with `str_chain_term` before
+/// `switch (x.ctr.tag)`, so a `.str` answer is still readable by every
+/// `base.bend` def that `match`es `SCon{h, t}`/`SNil`.
+///
+/// Ownership: NOTHING is released. `a` can share its cells with another owner
+/// (a `String.drop` tail does) and `b` is the caller's linear owner, but the
+/// answer borrows from neither: the block is `alloc_pinned`, above the
+/// frontier, so a `heap_release` cannot reach it and only `zig_entry`'s reset
+/// reclaims it — the documented second rule, the same trade `zig_str` and
+/// `show_buf` make.
 pub fn string_append(a: Term, b: Term, s0: u32, scon: u32, chr: u32) Term {
-    var first: ?Term = null;
-    var tail: ?[]Term = null;
-    if (!str_push_all(a, &first, &tail, s0, scon, chr)) return .{ .unit = {} };
-    const end = switch (b) {
-        // a `.str` cannot be a chain's tail, so it is decoded into Chars too
-        .str => blk: {
-            if (!str_push_all(b, &first, &tail, s0, scon, chr)) {
-                return .{ .unit = {} };
-            }
-            break :blk zig_ctr_at(s0);
-        },
-        else => b,
-    };
-    if (tail) |f| {
-        f[1] = end;
-        return first.?;
-    }
-    // `append(SNil{}, b)` is `b` itself, as base.bend says.
-    return end;
+    _ = chr;
+    var n: usize = 0;
+    var ca = StrCur{ .cur = a, .s0 = s0, .scon = scon };
+    while (ca.next()) |cp| n += utf8_size(cp);
+    var cb = StrCur{ .cur = b, .s0 = s0, .scon = scon };
+    while (cb.next()) |cp| n += utf8_size(cp);
+    if (n == 0) return .{ .str = "" };
+    const buf = show_buf(n);
+    if (buf.len < n) return .{ .unit = {} };
+    var at: usize = 0;
+    var wa = StrCur{ .cur = a, .s0 = s0, .scon = scon };
+    while (wa.next()) |cp| at += io_utf8(cp, buf[at..]);
+    var wb = StrCur{ .cur = b, .s0 = s0, .scon = scon };
+    while (wb.next()) |cp| at += io_utf8(cp, buf[at..]);
+    return .{ .str = buf[0..at] };
+}
+
+/// The number of UTF-8 bytes `io_utf8` writes for `cp`: a non-scalar Char is
+/// U+FFFD there, so it is three bytes here too. The two must agree, because
+/// `string_append` sizes its block with this and then fills it with that.
+fn utf8_size(cp: u32) usize {
+    const c: u32 = if (cp < 0x110000 and (cp < 0xD800 or cp > 0xDFFF))
+        cp else 0xFFFD;
+    return if (c < 0x80) 1 else if (c < 0x800) 2 else if (c < 0x10000) 3 else 4;
 }
 
 /// A `.str` as the `Chr`/`SCon` CHAIN the other lanes hold a `String` as.
@@ -1373,8 +1399,8 @@ pub fn string_append(a: Term, b: Term, s0: u32, scon: u32, chr: u32) Term {
 /// `U32.show`/`F32.show` are text overrides here, so they answered a `.str`
 /// — but a `.str` is unreadable to every `base.bend` def that `match`es a
 /// `String` (`Map.bit` walks `SNil`/`SCon{c, t}`), and the Zig match reads
-/// `.ctr.tag`. That is the same reason `string_append` answers a chain: a
-/// `Set`/`Map` key spelled `U32.show(n)` sat in a trie whose bit position was
+/// `.ctr.tag`. That is why a `Set`/`Map` key spelled `U32.show(n)` sat in a
+/// trie whose bit position was
 /// computed by `Map.msb` over a `.str`, so the key was never found
 /// (`evening_program`: `80111` for `81111`). Codepoints, not bytes, so the
 /// chain says what a literal says.
@@ -1389,6 +1415,25 @@ pub fn str_chain(s: []const u8, s0: u32, scon: u32, chr: u32) Term {
         return first.?;
     }
     return zig_ctr_at(s0);
+}
+
+/// A `String` TERM as a CHAIN a Zig `match` can read.
+///
+/// `str_chain` converts BYTES; this converts a value. A `String` has two shapes
+/// in this lane (the header above), and `zig_match` emits `switch (x.ctr.tag)`
+/// — a `.str` has no tag, so every `SNil`/`SCon` arm read the union's zeroed
+/// payload. The match emission calls this on a String scrutinee first.
+///
+/// A value that already IS a chain is handed back untouched: same cells, same
+/// one owner, so the arm's field lifts and the scrutinee's release are
+/// unchanged. Only a `.str` is materialised, and its cells are left to
+/// `zig_entry`'s reset (the documented second rule — nothing can read them
+/// after the entry ends), the same trade `string_append`'s own block makes.
+pub fn str_chain_term(t: Term, s0: u32, scon: u32, chr: u32) Term {
+    return switch (t) {
+        .str => |s| str_chain(s, s0, scon, chr),
+        else => t,
+    };
 }
 
 /// `String.length`: the number of CHARS, as `RuntimeJs`'s
@@ -2493,7 +2538,7 @@ test "string_contains starts at a Char, and an empty pattern matches" {
     arena().reset();
 }
 
-test "string_append answers with a chain, and decodes a str operand" {
+test "string_append answers with one pinned UTF-8 block" {
     arena().reset();
     const chr = str_chr;
     // two chains: "ab" ++ "cd"
@@ -2503,34 +2548,45 @@ test "string_append answers with a chain, and decodes a str operand" {
     try io_bytes(&sink_write, abcd, str_s0, str_scon);
     try testing.expectEqualStrings("abcd", sink_text());
     try testing.expectEqual(@as(u64, 4), str_len(abcd).nat);
-    // The answer is a CHAIN, not a `.str`: base.bend's String defs `match` on
-    // it, and a match reads `.ctr.tag`.
-    try testing.expect(abcd == .ctr);
-    try testing.expectEqual(str_scon, abcd.ctr.tag);
-    // two `.str` operands are decoded into Chars, so the answer is a chain too
+    // The answer is a `.str`, ONE UTF-8 byte per Char — not a chain. A chain
+    // costs 5 cells per Char (`SCon` 3 + `Chr` 2 = 80 bytes), so the
+    // 2^21-Char text `string_contains_long` builds would need 160 MiB.
+    try testing.expect(abcd == .str);
+    try testing.expectEqualStrings("abcd", abcd.str);
+    // two `.str` operands are read through, and the answer is flat again
     sink_reset();
     const flat = string_append(.{ .str = "ab" }, .{ .str = "cd" },
         str_s0, str_scon, chr);
     try io_bytes(&sink_write, flat, str_s0, str_scon);
     try testing.expectEqualStrings("abcd", sink_text());
-    try testing.expectEqual(str_scon, flat.ctr.tag);
-    // a `.str` on the RIGHT is a chain tail no match could read, so it is
-    // decoded as well; a chain on the right is shared, not copied
+    try testing.expect(flat == .str);
+    // a chain on the RIGHT is read through too, and a multi-byte Char keeps
+    // its bytes: `é` is two of them, so the block is longer than the Chars
     sink_reset();
-    const mixed = string_append(.{ .str = "a" }, chain_of(&.{ 0xE9 }),
+    const mixed = string_append(.{ .str = "a" }, chain_of(&.{0xE9}),
         str_s0, str_scon, chr);
     try io_bytes(&sink_write, mixed, str_s0, str_scon);
     try testing.expectEqualStrings("a\xc3\xa9", sink_text());
+    try testing.expectEqual(@as(usize, 3), mixed.str.len);
     try testing.expectEqual(@as(u64, 2), str_len(mixed).nat);
-    // `append(SNil{}, b)` is `b` itself, as base.bend's def says
-    const b = chain_of(&.{'x'});
-    const same = string_append(chain_of(&.{}), b, str_s0, str_scon, chr);
-    try testing.expectEqual(b.ctr.flds.ptr, same.ctr.flds.ptr);
-    // `append(a, SNil{})` ends the chain in the rodata SNil node
-    const tail = string_append(chain_of(&.{'x'}), chain_of(&.{}),
-        str_s0, str_scon, chr);
-    try testing.expectEqual(str_s0, tail.ctr.flds[1].ctr.tag);
-    try testing.expectEqual(@as(u64, 1), str_len(tail).nat);
+    // `append(SNil{}, b)` is `b`, as base.bend's def says; an empty answer is
+    // an empty `.str`, not a chain
+    try testing.expectEqualStrings("x", string_append(chain_of(&.{}),
+        chain_of(&.{'x'}), str_s0, str_scon, chr).str);
+    const none = string_append(chain_of(&.{}), chain_of(&.{}), str_s0, str_scon,
+        chr);
+    try testing.expect(none == .str);
+    try testing.expectEqual(@as(usize, 0), none.str.len);
+    // and the MATCH emission's conversion reads a `.str` back as the chain
+    // every `base.bend` String def `match`es on
+    const back = str_chain_term(abcd, str_s0, str_scon, chr);
+    try testing.expect(back == .ctr);
+    try testing.expectEqual(str_scon, back.ctr.tag);
+    try testing.expectEqual(@as(u64, 4), str_len(back).nat);
+    // a value that already IS a chain is handed straight back, same cells
+    const chain = chain_of(&.{'a'});
+    try testing.expectEqual(chain.ctr.flds.ptr,
+        str_chain_term(chain, str_s0, str_scon, chr).ctr.flds.ptr);
     arena().reset();
 }
 
