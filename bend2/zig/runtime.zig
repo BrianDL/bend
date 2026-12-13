@@ -152,6 +152,10 @@ pub const Ctr = struct { tag: u32, flds: []const Term };
 pub const Clo = struct {
     f: *const fn (*anyopaque, Term) anyerror!Step,
     env: *anyopaque,
+    /// The number of `Term` captures in `env`, so the loop can give the
+    /// block back once the closure has run and copied them out. Zero means
+    /// `NO_ENV` (or a runtime-local closure), which is never released.
+    env_len: usize = 0,
 };
 
 /// One step of a run: a value, a tail call to perform, or a fail-stop.
@@ -184,6 +188,15 @@ pub fn run_loop(first: Step) Step {
             .value, .fail => return step,
             .tail => |t| {
                 step = t.f.f(t.f.env, t.x) catch |e| return .{ .fail = err_text(e) };
+                // The closure copied its captures out of `env` before it
+                // returned this step, so this owner is spent. A closure that
+                // is shared has one owner per copy (`heap_retain`), and each
+                // application spends exactly one of them.
+                if (t.f.env_len > 0) {
+                    const b: []const Term = @as([*]const Term,
+                        @ptrCast(@alignCast(t.f.env)))[0..t.f.env_len];
+                    arena().release(b);
+                }
                 if (arena().exhausted) {
                     return .{ .fail = arena().why orelse ERR_HEAP };
                 }
@@ -524,6 +537,11 @@ pub const Heap = struct {
         switch (t) {
             .ctr => |c| self.release_owned(c.flds),
             .arr => |b| self.release(b),
+            .clo => |c| if (c.env_len > 0) {
+                const b: []const Term = @as([*]const Term,
+                    @ptrCast(@alignCast(c.env)))[0..c.env_len];
+                self.release(b);
+            },
             else => {},
         }
     }
@@ -718,6 +736,11 @@ pub fn heap_retain(t: Term) void {
     switch (t) {
         .ctr => |c| arena().retain(c.flds),
         .arr => |b| arena().retain(b),
+        .clo => |c| if (c.env_len > 0) {
+            const b: []const Term = @as([*]const Term,
+                @ptrCast(@alignCast(c.env)))[0..c.env_len];
+            arena().retain(b);
+        },
         else => {},
     }
 }
@@ -790,7 +813,7 @@ pub fn zig_clo_env(f: *const fn (*anyopaque, Term) anyerror!Step, flds: []const 
     if (flds.len == 0) return .{ .clo = .{ .f = f, .env = NO_ENV } };
     const owned = arena().alloc(flds.len) catch return .{ .unit = {} };
     @memcpy(owned, flds);
-    return .{ .clo = .{ .f = f, .env = @ptrCast(owned.ptr) } };
+    return .{ .clo = .{ .f = f, .env = @ptrCast(owned.ptr), .env_len = flds.len } };
 }
 
 // Nat
@@ -2629,14 +2652,14 @@ test "a released array block returns to its free list (MB-02 shape B)" {
 
 test "array allocation past the heap is a Step.fail, not a panic" {
     arena().reset();
-    // One array of 2^16 cells fills the heap exactly; the next one cannot be
+    // One array of 2^18 cells fills the heap exactly; the next one cannot be
     // served, so the heap latches and `run_loop` reports a fail-stop.
-    const big = array_new(.{ .nat = 15 }, .{ .u32 = 0 }, .{ .u32 = 0 });
+    const big = array_new(.{ .nat = 18 }, .{ .u32 = 0 }, .{ .u32 = 0 });
     try testing.expect(big == .arr);
-    try testing.expectEqual(@as(usize, 1) << 15, big.arr.len);
+    try testing.expectEqual(@as(usize, 1) << 18, big.arr.len);
     try testing.expect(!arena().exhausted);
-    // the header cell makes the next 2^15 block one cell too many
-    const over = array_new(.{ .nat = 15 }, .{ .u32 = 0 }, .{ .u32 = 0 });
+    // the header cell makes the next 2^18 block one cell too many
+    const over = array_new(.{ .nat = 18 }, .{ .u32 = 0 }, .{ .u32 = 0 });
     try testing.expect(over == .unit);
     try testing.expect(arena().exhausted);
     const out = run_loop(run_tail(hog_clo, .{ .unit = {} }));
@@ -3201,14 +3224,16 @@ test "each closure creation gets its own env block (MB-07)" {
     const y = run_val(run_clo(b, .{ .unit = {} }));
     try testing.expectEqual(@as(u64, 10), x.nat);
     try testing.expectEqual(@as(u64, 20), y.nat);
+    // applying a closure spends its one env owner: the captures were copied
+    // into the body before it returned, so the block is back on the free list.
+    try testing.expectEqual(@as(usize, 0), arena().live - start);
 
     // zero captures: a documented null the function ignores, never `undefined`
     const z = zig_clo_env(env_ignore, &.{});
     try testing.expect(NO_ENV == z.clo.env);
     try testing.expectEqual(@as(u64, 42), run_val(run_clo(z, .{ .unit = {} })).nat);
-    try testing.expectEqual(@as(usize, 2), arena().live - start);
+    try testing.expectEqual(@as(usize, 0), arena().live - start);
 
-    // nothing was released eagerly: the entry reset is what reclaims it
     arena().reset();
     try testing.expectEqual(@as(usize, 0), arena().live);
 }

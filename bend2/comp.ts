@@ -3570,6 +3570,60 @@ function zig_lines(s: string, n: number): string {
 let ZIG_CLOS: string[] = [];
 let ZIG_SITE = 0;
 
+// The defs whose tail calls TRANSITIVELY reach a closure application, computed
+// the way `js_lib` computes its `jumps` set: `graph_close` seeded with
+// `Clo~apply` over the tail-call edges. Such a def is printed as a `Step` body
+// (`fn bend_k__body(...) Step`) with a `run_val` in its outer pair, because a
+// tail call inside it may be a closure application — and the trampoline that is
+// already running has to be able to CONTINUE that step. A `Term`-returning body
+// can only nest it: `js_tail_closure`'s `bounce` tail calls `apply`, whose tail
+// call is the closure `x => bounce(p)`, so every turn of the recursion went
+// `bounce -> apply -> run_loop -> closure -> bounce` and wasm's fixed stack gave
+// out at 10^6 turns. `js_call` has the same rule from the other side: `$$k` is
+// `run_loop($k(...))` exactly when `jumps.has(k)`.
+//
+// A def that is a `$pc` loop keeps its `Term` body (a loop arm that leaves the
+// cycle is an ordinary call, which is what the loop prints today), so it is
+// neither a source nor a target of the Step rule; a tail call to one settles
+// into a value, exactly as before.
+let ZIG_JUMPS: Set<Name> = new Set();
+
+function zig_jump_defs(): Set<Name> {
+  const edges: Name[][] = [];
+  for (const [k, d] of done_defs(fun_runs)) {
+    if (intr_of(k) !== undefined || def_foreign(d) || loop_of(k).length > 0) {
+      continue;
+    }
+    const h = fun_of(k).h;
+    if (h === null) {
+      continue;
+    }
+    term_any(h, (s, tail) => {
+      const c = tail ? term_spine(s).k : null;
+      if (c !== null) {
+        edges.push([c, k]);
+      }
+      return false;
+    });
+  }
+  return graph_close(new Set<Name>([CLO_APPLY]), edges);
+}
+
+// zig_step_call prints a tail call to a def in `ZIG_JUMPS` as its Step body, so
+// the running trampoline continues it. `null` for anything else — an effect, an
+// intrinsic, a `$pc` loop, a foreign def — which the caller prints as a value.
+function zig_step_call(sc: Scope, k: Name, xs: HTerm[]): string | null {
+  if (!ZIG_JUMPS.has(k) || intr_of(k) !== undefined
+    || ZIG_EFF[Bend.name_key(k)] !== undefined) {
+    return null;
+  }
+  const tld = tld_of(k);
+  if (!done_live(tld) || def_foreign(tld) || loop_of(k).length > 0) {
+    return null;
+  }
+  return `${name_id("bend_", k)}__body(${xs.map((a) => zig_expr(sc, a)).join(", ")})`;
+}
+
 // zig_step prints a term as a `Step`, which is what a closure function returns:
 // applying a closure is a tail step the trampoline continues, and anything else
 // settles into a value.
@@ -3578,6 +3632,10 @@ function zig_step(sc: Scope, tm: HTerm, ty0: HTerm | null): string {
   const m = term_spine(x);
   if (m.k === CLO_APPLY) {
     return `return run_clo(${zig_expr(sc, m.xs[0])}, ${zig_expr(sc, m.xs[1])});`;
+  }
+  const z = m.k === null ? null : zig_step_call(sc, m.k, m.xs);
+  if (z !== null) {
+    return `return ${z};`;
   }
   return `return .{ .value = ${zig_nest(zig_expr(sc, x, ty), 4)} };`;
 }
@@ -4313,10 +4371,11 @@ function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
 // The pair is kept because the trace of a def names `bend_x__body`, which is
 // what `-O Debug` prints when a value read inside it is wrong.
 function zig_region(fn: string, sig: string, params: string[],
-  body: string): string {
-  return `fn ${fn}__body(${sig}) Term {\n${body}\n}\n\n`
+  body: string, step = false): string {
+  const call = `${fn}__body(${params.join(", ")})`;
+  return `fn ${fn}__body(${sig}) ${step ? "Step" : "Term"} {\n${body}\n}\n\n`
     + `pub fn ${fn}(${sig}) Term {\n`
-    + `    return ${fn}__body(${params.join(", ")});\n}`;
+    + `    return ${step ? `run_val(${call})` : call};\n}`;
 }
 
 // zig_def prints one pub fn per def, Term in and Term out. A def in a tail
@@ -4350,9 +4409,10 @@ function zig_def(k: Name, def: Bend.Def): string {
   if (loop.length === 0) {
     const params = live.map(([, x]) => name_local(sc, x));
     const body: string[] = [];
-    zig_func(sc, h!, def.T, params, null, body);
+    const step = ZIG_JUMPS.has(k);
+    zig_func(sc, h!, def.T, params, null, body, step ? zig_step : null);
     const sig = params.map((p) => `${p}: Term`).join(", ");
-    return zig_region(fn, sig, params, zig_lines(body.join("\n"), 4));
+    return zig_region(fn, sig, params, zig_lines(body.join("\n"), 4), step);
   }
   const pc = loop.length > 1;
   const arity = Math.max(...loop.map((d) => fun_of(d).live.length));
@@ -4465,8 +4525,10 @@ export function zig_lib(book0: Bend.Book): string {
   ZIG_BLK = 0;
   ZIG_SITE = 0;
   ZIG_CLOS = [];
-  // A closure application needs no trampoline wrapper: zig_expr runs it to a
-  // value with `run_val`, so every def still returns a Term.
+  // Which defs' tail calls reach a closure application, so which of them need a
+  // `Step` body. Computed BEFORE any body is printed, because the answer decides
+  // the return type of the function being printed.
+  ZIG_JUMPS = zig_jump_defs();
   const defs = done_defs(fun_runs).map(([k, def]) => zig_def(k, def))
     .filter((d) => d !== "");
   const clos = ZIG_CLOS.join("\n\n");
