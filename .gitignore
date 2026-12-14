@@ -4,3 +4,18 @@
 node_modules/
 *.tgz
 *.bendtt
+
+# Zig build cache: zig build-exe drops these in the CWD if no cache dir is given
+/z/
+/o/
+/h/
+/b/
+/builtin.zig
+.zig-cache/
+zig-cache/
+
+# Also match a root file of the same name (git check-ignore z has no trailing slash)
+/z
+/o
+/h
+/b

@@ -78,7 +78,9 @@ type Open = { ps: Of<"Var">[]; b: HTerm };
 
 type Cell = number | boolean;
 
-type Intr = { C?: string | string[] | null; JS?: string };
+// C may be null: the op exists on this target but has no inline template of
+// its own. ZIG is the same, so availability is field presence, not truthiness.
+type Intr = { C?: string | string[] | null; JS?: string; ZIG?: string | null };
 
 type Dom = [Bend.Quant, Name, HTerm];
 
@@ -236,6 +238,197 @@ const OPERATIONS: Record<string, Intr> = Object.setPrototypeOf({
   }])),
 }, null);
 
+// Zig intrinsic text. Each entry is spread over the existing row so the C and
+// JS lanes are copied untouched and only the ZIG key is added: a post-pass
+// over the generated table would eat the other lanes' text. Every value is a
+// Term, so an entry takes the field out, does the work, and wraps it back.
+// `$T`/`$F` are the book's True/False constructor tags, filled in by zig_call.
+// An op left out has no ZIG field, so intr_of refuses it by name.
+const ZIG_U32 = (o: string) => `zig_u32t(zig_u32($0) ${o} zig_u32($1))`;
+const ZIG_CMP = (o: string) => `zig_bool(zig_u32($0) ${o} zig_u32($1), $T, $F)`;
+Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
+  add: ZIG_U32("+%"), sub: ZIG_U32("-%"), and: ZIG_U32("&"),
+  or: ZIG_U32("|"), xor: ZIG_U32("^"), mul: ZIG_U32("*%"),
+  is_eq: ZIG_CMP("=="), is_ne: ZIG_CMP("!="), is_lt: ZIG_CMP("<"),
+  is_le: ZIG_CMP("<="), is_gt: ZIG_CMP(">"), is_ge: ZIG_CMP(">="),
+  is_zero: `zig_bool(zig_u32($0) == 0, $T, $F)`,
+  inc: `zig_u32t(zig_u32($0) +% 1)`,
+  dec: `zig_u32t(zig_u32($0) -% 1)`,
+  div: `(if (zig_u32($1) == 0) zig_u32t(0)`
+    + ` else zig_u32t(zig_u32($0) / zig_u32($1)))`,
+  mod: `(if (zig_u32($1) == 0) $0`
+    + ` else zig_u32t(zig_u32($0) % zig_u32($1)))`,
+  // `shln`/`shrn` take their count as a Nat (`base.bend`), so the count is
+  // read with `zig_nat`; `zig_u32` here read the wrong union field and only
+  // looked right in a release build, where the low word of a Nat happens to
+  // sit where a u32 would.
+  shln: `(if (zig_nat($1) >= 32) zig_u32t(0) else zig_u32t(zig_u32($0)`
+    + ` << @as(u5, @intCast(zig_nat($1)))))`,
+  shrn: `(if (zig_nat($1) >= 32) zig_u32t(0) else zig_u32t(zig_u32($0)`
+    + ` >> @as(u5, @intCast(zig_nat($1)))))`,
+  from_nat: `zig_u32t(@truncate(zig_nat($0)))`,
+  to_nat: `zig_natt(zig_u32($0))`,
+  not: `zig_u32t(~zig_u32($0))`,
+  shl: `zig_u32t(zig_u32($0) << 1)`,
+  shr: `zig_u32t(zig_u32($0) >> 1)`,
+  min: `zig_u32t(@min(zig_u32($0), zig_u32($1)))`,
+  max: `zig_u32t(@max(zig_u32($0), zig_u32($1)))`,
+}).map(([k, z]) => ["U32." + k, { ...OPERATIONS["U32." + k], ZIG: z }])));
+// A `Bool` is a CONSTRUCTOR in this lane: `True`/`False` are `.ctr` terms with
+// the book's tags, so a Bool operand must be read with `zig_bool_is` (the tag),
+// never with `zig_u32` (the `.u32` union field). `zig_u32` on a `.ctr` Term
+// reads the tag/flds words as a u32, which is nonzero for BOTH tags, so
+// `and`/`or`/`xor`/`not` all answered True whenever they should have answered
+// False (gameoflife #42: `Bool.or(is_eq(n,2), is_eq(n,3))` was always True).
+Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
+  or: "zig_bool(zig_bool_is($0, $T) or zig_bool_is($1, $T), $T, $F)",
+  and: "zig_bool(zig_bool_is($0, $T) and zig_bool_is($1, $T), $T, $F)",
+  xor: "zig_bool(zig_bool_is($0, $T) != zig_bool_is($1, $T), $T, $F)",
+  not: "zig_bool(!zig_bool_is($0, $T), $T, $F)",
+}).map(([k, z]) => ["Bool." + k, { ...OPERATIONS["Bool." + k], ZIG: z }])));
+const ZIG_F32 = (o: string) => `zig_f32t(zig_f32($0) ${o} zig_f32($1))`;
+const ZIG_FCMP = (o: string) => `zig_bool(zig_f32($0) ${o} zig_f32($1), $T, $F)`;
+const ZIG_MATH = (f: string) => `zig_f32t(${f}(zig_f32($0)))`;
+Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
+  add: ZIG_F32("+"), sub: ZIG_F32("-"), mul: ZIG_F32("*"),
+  div: ZIG_F32("/"),
+  is_eq: ZIG_FCMP("=="), is_ne: ZIG_FCMP("!="), is_lt: ZIG_FCMP("<"),
+  is_le: ZIG_FCMP("<="), is_gt: ZIG_FCMP(">"), is_ge: ZIG_FCMP(">="),
+  neg: `zig_f32t(-zig_f32($0))`,
+  sqrt: ZIG_MATH("@sqrt"), exp: ZIG_MATH("@exp"), log: ZIG_MATH("@log"),
+  log2: ZIG_MATH("@log2"), log10: ZIG_MATH("@log10"),
+  sin: ZIG_MATH("@sin"), cos: ZIG_MATH("@cos"), tan: ZIG_MATH("@tan"),
+  // Zig has a builtin for neither the inverse trig trio nor the hyperbolics
+  // (0.17.1: `invalid builtin function: '@asin'`); std.math has all six, and
+  // each is generic over the float type, so the f32 stays an f32.
+  asin: ZIG_MATH("std.math.asin"), acos: ZIG_MATH("std.math.acos"),
+  atan: ZIG_MATH("std.math.atan"),
+  sinh: ZIG_MATH("std.math.sinh"), cosh: ZIG_MATH("std.math.cosh"),
+  tanh: ZIG_MATH("std.math.tanh"),
+  floor: ZIG_MATH("@floor"), ceil: ZIG_MATH("@ceil"),
+  trunc: ZIG_MATH("@trunc"), abs: ZIG_MATH("@abs"),
+  atan2: `zig_f32t(std.math.atan2(zig_f32($0), zig_f32($1)))`,
+  bits: `zig_u32t(f32_bits(zig_f32($0)))`,
+  to_u32: `zig_u32t(f32_to_u32(zig_f32($0)))`,
+  from_nat: `zig_f32t(@floatFromInt(zig_nat($0)))`,
+  // A `String` that a `base.bend` def `match`es must be the `Chr`/`SCon`
+  // chain, not a `.str`: the Zig match reads `.ctr.tag`. `str_chain` is
+  // `string_append`'s own builder.
+  show: `str_chain(f32_show(zig_buf(), zig_f32($0)), $N, $C, $H)`,
+  // `F32.read` answers a `Maybe`, so the emitter passes the book's `Some`/
+  // `None` tags (`$M`/`$O`) the way it passes `$T`/`$F` for a Bool; the runtime
+  // parses either shape of a `String` and rounds the text to f32 in one step.
+  read: `f32_read_term($0, $N, $C, $M, $O)`,
+  // C's `fmod`/JS's `%`: the sign of the DIVIDEND, not a floor-mod.
+  mod: `zig_f32t(f32_mod(zig_f32($0), zig_f32($1)))`,
+  // IEEE `pow`: `0^0 = 1`, `1^y = 1`, `(-1)^inf = 1`.
+  pow: `zig_f32t(f32_pow(zig_f32($0), zig_f32($1)))`,
+}).map(([k, z]) => ["F32." + k, { ...OPERATIONS["F32." + k], ZIG: z }])));
+Object.assign(OPERATIONS, {
+  "U32.to_f32": { ...OPERATIONS["U32.to_f32"],
+    ZIG: "zig_f32t(@floatFromInt(zig_u32($0)))" },
+  // `U32.show` is a base.bend def that builds a cons-list of `Char`; the Zig
+  // lane spells the digits itself, then answers the SAME cons-list with
+  // `str_chain` — a `.str` here is a `String` no `match` in `base.bend` can
+  // read (`Map.bit`/`Map.msb` walk `SNil`/`SCon`), which lost the `Set` key
+  // `U32.show(12)` in `evening_program`.
+  // No C or JS field: `has` is false for those lanes, which keep the def.
+  "U32.show": { ZIG: "str_chain(u32_show(zig_u32_buf_get(), zig_u32($0)), $N, $C, $H)" },
+});
+
+Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
+  add: "nat_add($0, $1)",
+  mul: "nat_mul($0, $1)",
+  // `Nat.double` is `nat_chk($0 + $0)` in both other lanes: one exact 48-bit
+  // addition, never an f64 one.
+  double: "nat_double($0)",
+  sub: `zig_natt(if (zig_nat($0) < zig_nat($1)) 0`
+    + ` else zig_nat($0) - zig_nat($1))`,
+  min: "zig_natt(@min(zig_nat($0), zig_nat($1)))",
+  max: "zig_natt(@max(zig_nat($0), zig_nat($1)))",
+  is_lt: "zig_bool(zig_nat($0) < zig_nat($1), $T, $F)",
+  // A `Cmp` is the three zero-field constructors `LT`/`EQ`/`GT`, so the
+  // emitter passes their tags ($L/$E/$G) and the runtime compares the full
+  // 48-bit Nats — `2^48 - 2` and `2^48 - 1` stay distinct.
+  cmp: "nat_cmp_term($0, $1, $L, $E, $G)",
+  divmod: "nat_divmod_term($S, $0, $1)",
+}).map(([k, z]) => ["Nat." + k, { ...OPERATIONS["Nat." + k], ZIG: z }])));
+Object.assign(OPERATIONS, {
+  // `U32.cmp` is the same three constructors on the UNSIGNED 32-bit value, so
+  // `4294967295 > 0`; a signed comparison would answer LT there.
+  "U32.cmp": { ...OPERATIONS["U32.cmp"],
+    ZIG: "u32_cmp_term($0, $1, $L, $E, $G)" },
+  // `31 - clz(x | 1)`, the C lane's formula: log2 of zero is 0, not a trap.
+  // `U32.log2` returns a NAT, not a U32, so the answer must be a `.nat` term:
+  // `zig_u32t` built a `.u32`, and `Nat.show` then read `.nat` off a union
+  // whose upper word is not part of the u32 payload — ~4.7e15 of stack
+  // garbage (`native_numeric_boundaries`).
+  "U32.log2": { ...OPERATIONS["U32.log2"],
+    ZIG: "zig_natt(31 - @as(u64, @clz(zig_u32($0) | 1)))" },
+});
+
+// `Array` is a heap slice in this lane (`Term.arr`), so every op is ONE
+// runtime call: the ZIG text is an expression, and a `$0` written twice would
+// run its expression — and maybe allocate — twice. `$S` is the book's pair
+// constructor tag: the TYPE is `Sigma`, but the value is `Tuple{fst, snd}`
+// (`base.bend`), and a match reads `.ctr.tag`, so the tag must be `Tuple`'s.
+// It used to say `Sigma`, which is not a constructor at all: `zig_tag` then
+// answered 0 and every Array pair was built with a tag no arm could match.
+// `Array.fork`/`Array.join` are base.bend defs (`(a, a)` and `a`), so they
+// need no entry here.
+Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
+  new: "array_new($0, $1, $2)",
+  get: "array_get($0, $1, $S)",
+  get_unchecked: "array_get_unchecked($0, $1, $S)",
+  set: "array_set($0, $1, $2)",
+  size: "array_size($0, $S)",
+  swap: "array_swap($0, $1, $2, $S)",
+}).map(([k, z]) => ["Array." + k, { ...OPERATIONS["Array." + k], ZIG: z }])));
+
+// `Array.clone` answers the book's PAIR — the array it was handed and an
+// INDEPENDENT copy of it — so this lane builds the same `Sigma` pair (`Tuple`
+// constructor) the other Array ops answer. `array_clone` copies the flat slice
+// into a fresh block: the two handles then share no cell, exactly as the C
+// lane's `blk_copy` and the JS lane's `slice()` do.
+Object.assign(OPERATIONS, {
+  "Array.clone": { ...OPERATIONS["Array.clone"], ZIG: "array_clone($0, $S)" },
+});
+
+// The nine `Array.atomic.*` ops. The C lane's `a32_*` helpers and the JS
+// lane's `Atomics.*` both read the cell, compute, store, and answer the OLD
+// value beside the array. The gate runs ONE thread, so a plain
+// read-modify-write gives the same VALUES; the `atomic` in the name is the JS
+// API, not a threading model to reproduce, and a mutex or spin loop would add
+// nothing the tests can see. `$S` is the pair's `Tuple` tag.
+Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
+  add: "array_atomic_add($0, $1, $2, $S)",
+  min: "array_atomic_min($0, $1, $2, $S)",
+  max: "array_atomic_max($0, $1, $2, $S)",
+  and: "array_atomic_and($0, $1, $2, $S)",
+  or: "array_atomic_or($0, $1, $2, $S)",
+  xor: "array_atomic_xor($0, $1, $2, $S)",
+  exch: "array_atomic_exch($0, $1, $2, $S)",
+  cas: "array_atomic_cas($0, $1, $2, $3, $S)",
+  fadd: "array_atomic_fadd($0, $1, $2, $S)",
+}).map(([k, z]) => ["Array.atomic." + k, {
+  ...OPERATIONS["Array.atomic." + k], ZIG: z }])));
+
+// A `String` has TWO shapes in this lane — a `.str` (a literal that did not
+// desugar, a host edge, or a `show` result) and the `SNil`/`SCon` chain the
+// emitter builds for a computed String — so each of these is ONE runtime call
+// that walks both, for the reason the Array ops are: a `$0` written twice
+// would run its expression twice. `$N`/`$C`/`$H` are the book's `SNil`,
+// `SCon` and `Chr` tags, filled in by `zig_call` beside `$T`/`$F`/`$S`.
+// `String.append` answers with a CHAIN even for `.str` operands, because the
+// base.bend String defs that consume it `match` on it and a match reads
+// `.ctr.tag`.
+Object.assign(OPERATIONS, Object.fromEntries(Object.entries({
+  append: "string_append($0, $1, $N, $C, $H)",
+  eq: "string_eq($0, $1, $N, $C, $T, $F)",
+  length: "string_length($0, $N, $C)",
+  contains: "string_contains_term($0, $1, $N, $C, $T, $F)",
+}).map(([k, z]) => ["String." + k, { ...OPERATIONS["String." + k], ZIG: z }])));
+
 // Optimized
 // ---------
 
@@ -291,7 +484,33 @@ export const PROBES: Of<"Var">[] = [];
 
 const DUMMY = probe("~");
 
+// Tgt
+// ===
+
+// The lane a File is emitted for. Every lane question goes through is_c(),
+// is_js() and is_zig() below, so FL.tgt is read in one style:
+//   FL.tgt === "c"    the C emitter, written by compile_book
+//   FL.tgt === "js"   the JS emitter, written by js_lib and js_book
+//   FL.tgt === "zig"  reserved: there is no zig_* emitter yet, so every zig
+//                     arm dies instead of falling back to the C form
+export type Tgt = "c" | "js" | "zig";
+
+// The extension a lane resolves a foreign import through.
+const TGT_EXT: Record<Tgt, string> = { c: ".c", js: ".js", zig: ".zig" };
+
 let FL: File;
+
+function is_c(): boolean {
+  return FL.tgt === "c";
+}
+
+function is_js(): boolean {
+  return FL.tgt === "js";
+}
+
+function is_zig(): boolean {
+  return FL.tgt === "zig";
+}
 
 // Name
 // ====
@@ -544,15 +763,33 @@ function dom_live([q]: Dom): boolean {
 // Intr
 // ====
 
+// The targets a name is considered on: the lane being emitted. The name is
+// passed so Phase 3 can narrow this per def, once a def may declare zig only.
+function targets(name: Name): Tgt[] {
+  void name;
+  return [FL.tgt];
+}
+
+// An op is available on a target when that target's field is present: C is
+// null for an op that exists with no inline template, so presence, not truth,
+// decides. ZIG is null the same way.
+function has(t: Tgt, it: Intr): boolean {
+  return t === "c" ? it.C !== undefined
+    : t === "js" ? it.JS !== undefined
+    : it.ZIG !== undefined;
+}
+
 function intr_of(k: Name): Intr | undefined {
   const tld = tld_of(k);
-  const it = tld?.$ === "Def" && tld.i === undefined && tld.b && OPERATIONS[k];
-  return it && (FL.js ? it.JS : it.C !== undefined) ? it : undefined;
+  const it = tld?.$ === "Def" && tld.i === undefined && tld.b
+    ? OPERATIONS[k] : undefined;
+  return it && targets(k).some((t) => has(t, it)) ? it : undefined;
 }
 
 function op_bare(t: HTerm): boolean {
   const s = term_strip(t);
-  return s.$ === "Var" || term_const(s) && !(FL.js && s.$ === "Ctr"
+  return s.$ === "Var" || term_const(s) && !((is_js() || is_zig())
+    && s.$ === "Ctr"
     && (s.k in OPTIMIZED.Array || Bend.u32_from_term(s, "F32")! >= 2 ** 31));
 }
 
@@ -1140,11 +1377,11 @@ function arg_key(k: Name, i: number): string {
   return k + "~" + i;
 }
 
-function file_new(book: Bend.Book, js: boolean) {
+function file_new(book: Bend.Book, tgt: Tgt) {
   PROBES.length = 1;
   return {
     book,
-    js,
+    tgt,
     bangs: new Set<Name>(),
     sites: new Map<Name, number>(),
     srcs: new Map<Name, Set<Name> | null>(),
@@ -1218,13 +1455,21 @@ function file_book(roots: Name[]): void {
   for (const d of FL.srcs.keys()) {
     const tld = tld_of(d);
     // ty_srcs only finds ADTs, and only the C lane reads those
-    if (!FL.js) {
+    if (is_c()) {
       for (const x of tld?.$ === "ADT" ? tld.c : tld ? [tld] : []) {
         ty_srcs(x.T);
       }
     }
     if (def_foreign(tld)) {
-      effect_src(d, tld);
+      // The Zig lane reads no foreign source at all: tier 1 is a host import
+      // declared in the prelude, tier 2 is out of scope and says so.
+      if (is_zig()) {
+        if (!(Bend.name_key(d) in ZIG_EFF)) {
+          zig_tier2(d);
+        }
+      } else {
+        effect_src(d, tld);
+      }
     }
     if (!done_live(tld)) {
       continue;
@@ -1719,7 +1964,7 @@ function unit_emit(u: Unit): void {
 
 function main_pure(book: Bend.Book, whole = false): Bend.Book {
   const main = book.tlds.main;
-  FL = file_new(book, whole);
+  FL = file_new(book, whole ? "js" : "c");
   file_owned();
   if (!book.tlds.IO) {
     die("a build needs import Base");
@@ -1973,7 +2218,8 @@ function emit_hold(sc: Scope, exprs: string[], k: string,
   ks?: Kind[]): string[] {
   return exprs.map((ex, i) => {
     const al = name_local(sc, k);
-    file_push(sc, `${FL.js ? "const" : lay_c(ks?.[i] ?? "w64")} ${al} = ${ex};`);
+    file_push(sc, `${is_js() || is_zig() ? "const"
+      : lay_c(ks?.[i] ?? "w64")} ${al} = ${ex};`);
     return al;
   });
 }
@@ -2529,6 +2775,10 @@ function row_val(sc: Scope, s: HTerm, ty: HTerm | null): Cell | null {
   }
   const m = term_spine(s);
   const js = m.t.$ === "Ref" ? intr_of(m.t.k)?.JS : undefined;
+  // a zig row has no folder of its own yet: never run the JS one for it
+  if (is_zig() && js !== undefined) {
+    die(`the ${FL.tgt} target has no row folder yet`);
+  }
   const xs = m.args.map((a) => row_val(sc, row_term(sc, a), null));
   // an op's JS runs here if it calls nothing past EXACT
   return js === undefined || xs.includes(null)
@@ -2544,9 +2794,11 @@ function emit_tab(sc: Scope, cells: HTerm[] | null, ty: HTerm,
     return null;
   }
   const k = ty_adt(ty)!.k;
-  const key = vs.map((v) => FL.js ? js_word(k, v) : v + "ull").join(", ");
+  const key = vs.map((v) => is_js() ? js_word(k, v)
+    : is_zig() ? zig_word(k, v) : v + "ull").join(", ");
   const tab = "TAB_" + memo(FL.tabs, key, () => FL.tabs.size);
-  return FL.js ? `${tab}[Math.min(${s}, ${vs.length - 1})]`
+  return is_js() ? `${tab}[Math.min(${s}, ${vs.length - 1})]`
+    : is_zig() ? zig_tab(tab, s, vs.length - 1)
     : `TAB_AT(${tab}, ${s}, ${vs.length - 1})`;
 }
 
@@ -2627,7 +2879,7 @@ function emit_chain(sc: Scope, arms: [string, () => void][]): void {
     sc.seg.tab++;
     body();
     sc.seg.tab--;
-    if (FL.js) {
+    if (!is_c()) {
       return;
     }
     return ls.slice(n).join("\n")
@@ -2651,11 +2903,14 @@ function emit_chain(sc: Scope, arms: [string, () => void][]): void {
 
 const ID_WORDS = /\/\/.*|\/\*[^]*?\*\/|"(?:\\[^]|[^"\\\n])*"|'(?:\\[^]|[^'\\\n])*'|`(?:\\[^]|[^`\\])*`|(?<![$\u200c\u200d\p{ID_Continue}])([CF]ID)\(([\w./~-]+)\)/gu;
 const ID_C = RegExp(ID_WORDS.source.replace(".", "[^\\r\\n]"), "gu");
+// Zig's id syntax is not wired yet: c_ids refuses that lane on entry, so this
+// constant only keeps the three-way select total.
+const ID_ZIG = ID_C;
 
 function c_ids(src: string, m = "", use?: (p: string, k: Name) => void): string {
-  return src.replace(FL.js ? ID_WORDS : ID_C, (t, p, k, at) => {
+  return src.replace(is_js() ? ID_WORDS : is_zig() ? ID_ZIG : ID_C, (t, p, k, at) => {
     // '#' starts a private JS name; C's ## may paste an ID macro.
-    if (!p || (FL.js && src[at - 1] === "#")) {
+    if (!p || ((is_js() || is_zig()) && src[at - 1] === "#")) {
       return t;
     }
     const q = [m === "" ? k : m + ":" + k, k].find((q) => q in FL.book.ctrs
@@ -2665,15 +2920,17 @@ function c_ids(src: string, m = "", use?: (p: string, k: Name) => void): string 
       return t;
     }
     if (q === undefined) die(`${p}(${k}) names no constructor or def`);
-    return FL.js ? JSON.stringify(p === "CID" && q in FL.book.ctrs
-      ? js_tag(q) : q) : name_id(p + "_", q);
+    return is_js() ? JSON.stringify(p === "CID" && q in FL.book.ctrs
+      ? js_tag(q) : q) : is_zig() ? die(`the ${FL.tgt} target has no id form yet`)
+      : name_id(p + "_", q);
   });
 }
 
 function effect_src(k: Name, tld: Bend.Def & { i: string[] }): void {
-  const miss = FL.js ? "a foreign def without a .js import: " : "no .c import: ";
+  const miss = is_js() ? "a foreign def without a .js import: "
+    : is_zig() ? "a foreign def without a .zig import: " : "no .c import: ";
   const path = fs.realpathSync(tld.i.find((x) =>
-    x.endsWith(FL.js ? ".js" : ".c")) ?? die(miss + Bend.name_key(k)));
+    x.endsWith(TGT_EXT[FL.tgt])) ?? die(miss + Bend.name_key(k)));
   const m = tld.m ?? "";
   const seen = FL.effs.get(path);
   if (seen && seen[0] !== m) {
@@ -2681,9 +2938,10 @@ function effect_src(k: Name, tld: Bend.Def & { i: string[] }): void {
   }
   if (!seen) {
     const raw = fs.readFileSync(path, "utf8");
-    const src = FL.js ? raw : raw.replace(/\\[ \t]*(\r\n?|\n)/g, "");
+    const src = is_js() || is_zig() ? raw
+      : raw.replace(/\\[ \t]*(\r\n?|\n)/g, "");
     FL.effs.set(path, [m, src]);
-    if (!FL.js) c_ids(src, m, (p, q) => {
+    if (is_c()) c_ids(src, m, (p, q) => {
       if (p === "CID" && q in FL.book.ctrs) src_add(FL.book.ctrs[q].f);
       if (p === "FID" && fun_runs(tld_of(q))) {
         src_add(q);
@@ -2787,7 +3045,7 @@ function c_header(segs: Seg[], clos: string[]): string {
 }
 
 export function compile_book(book: Bend.Book): string {
-  FL = file_new(main_pure(book), false);
+  FL = file_new(main_pure(book), "c");
   file_book(["main", ...RUNTIME_ADTS]);
   const us = c_units();
   const all = us.flatMap((u) => u.segs);
@@ -2817,7 +3075,7 @@ export function compile_book(book: Bend.Book): string {
   const raw = c_ids(runtime_c("\0", "\0", "\0", "\0")).split("\0");
   const c = String.raw({ raw }, tabs, img, text, reqs);
   // keep nothing memoized: clang may run next while this process waits
-  FL = file_new(book, false);
+  FL = file_new(book, "c");
   return c;
 }
 
@@ -2888,6 +3146,17 @@ function js_text(t: HTerm): string {
 function js_word(k: Name, u: number): string {
   const v = k === "F32" ? Bend.f32_from_bits(u) : u;
   return Object.is(v, -0) ? "-0" : String(v);
+}
+
+// Zig has no word form yet. This stub keeps the three-way select total and
+// dies loudly rather than falling through to the C form.
+function zig_word(k: Name, u: number): string {
+  return die(`the ${FL.tgt} target has no word form yet: ${k} ${u}`);
+}
+
+// Zig has no table access form yet either.
+function zig_tab(tab: string, s: string, n: number): string {
+  return die(`the ${FL.tgt} target has no table access form yet: ${tab}[${n}]`);
 }
 
 function js_key(n: Name): string {
@@ -3035,6 +3304,9 @@ function js_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[]): void {
 }
 
 function js_def(k: Name, def: Bend.Def): void {
+  if (intr_of(k)) {
+    return;
+  }
   const sc = scope_new();
   sc.seg.def = k;
   FL.unit!.segs.push(sc.seg);
@@ -3076,6 +3348,1285 @@ function js_def(k: Name, def: Bend.Def): void {
 
 // Across a host edge nat_in checks a Nat, a U32 is masked; text gets U+FFFD
 // for non-scalars.
+// Zig
+// ---
+
+// A Zig string literal, with non-ASCII code points escaped so the output does
+// not depend on the source file's encoding.
+function zig_text(s: string): string {
+  let out = '"';
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    out += ch === '"' ? '\\"' : ch === "\\" ? "\\\\"
+      : ch === "\n" ? "\\n" : ch === "\r" ? "\\r"
+      : ch === "\t" ? "\\t" : c >= 0x20 && c < 0x7f ? ch
+      : `\\u{${c.toString(16)}}`;
+  }
+  return out + '"';
+}
+
+function zig_tag(k: Name): number {
+  return Object.keys(FL.book.ctrs).indexOf(k) + 1;
+}
+
+// Effects, tier 1
+// ---------------
+
+// The effects that need no operating system. Each one is COMPILED IN: its
+// source lives in `bend2/effs/<name>.zig` and `zig_eff_prelude()` reads it and
+// concatenates it into the emitted module, exactly the way the C lane
+// concatenates `effs/<name>.c`. A program that uses only these effects builds
+// and runs with NO `host.c` — `zig build-exe p.zig` with no host file at all.
+//
+// The `wasm32-freestanding` class still needs a host for the four things a
+// module without an OS cannot do itself (write, entropy, a clock, argv), so
+// each of those implementations declares its OWN `env` import (`@extern`) in
+// the freestanding branch of its own file. The import names and shapes are the
+// ones `tools/run_zig_wasm.mjs` already supplies, so the host contract is
+// unchanged; the native branch of the same file needs no import at all.
+//
+// The call is emitted eagerly at the Bend call site, in place of the partial
+// application the JS lane builds: there is no IO runtime on the far side of a
+// freestanding module, so there is no continuation to hand back. Every
+// benchmark's `main` ends in exactly one of these, which is what makes that
+// sound here.
+//
+// `heap.check` is not a tier-1 IO effect: it is a per-test foreign def whose C
+// body only REPORTS (see `effs/heap_check.zig`). Binding it here is what lets
+// those tests run on this lane at all, and reporting rather than freeing is what
+// keeps the value the caller still holds alive.
+const ZIG_EFF: Record<Name, string> = Object.setPrototypeOf({
+  "IO.print": "io_print_term",
+  "IO.print_err": "io_print_err_term",
+  "IO.write": "io_write_term",
+  "IO.random_u32": "io_random_u32_term",
+  "IO.now": "io_now_term",
+  "IO.args": "io_args_eff",
+  "heap.check": "io_heap_check_term",
+  "IO.sleep": "io_sleep_term",
+  "IO.thread_count": "io_thread_count_term",
+  "File.open": "io_file_open_term",
+  "File.open_bytes": "io_file_open_bytes_term",
+  "File.close": "io_file_close_term",
+  "File.read": "io_file_read_term",
+  "File.read_bytes": "io_file_read_bytes_term",
+  "File.read_at": "io_file_read_at_term",
+  "File.write": "io_file_write_term",
+  "File.write_bytes": "io_file_write_bytes_term",
+  "File.write_at": "io_file_write_at_term",
+  "File.size": "io_file_size_term",
+  "Socket.close": "io_socket_close_term",
+  "Listener.close": "io_listener_close_term",
+  "IO.spawn": "io_spawn_eff",
+  "Chan.new": "io_chan_new_eff",
+  "Chan.send": "io_chan_send_eff",
+  "Chan.recv": "io_chan_recv_eff",
+  "Chan.try_send": "io_chan_try_send_eff",
+  "Chan.try_recv": "io_chan_try_recv_eff",
+  "Chan.close": "io_chan_close_eff",
+}, null);
+
+// Everything else in `bend2/effs/` needs an operating system this lane has no
+// shape for YET: the socket operations that wait (a blocking `poll` is the only
+// thing this single-threaded module can do with them), and `File.read_line`,
+// whose buffer the C lane threads through read, write and close. Named rather
+// than called "unsupported" so the message says which tier it does run on.
+//
+// `IO.spawn` and the `Chan` family are IN the table above because neither needs
+// a host: `effs/spawn.zig` drives the action with the runtime's own `bend_drive`
+// and `effs/chan.zig` is a row of Terms and a ring. What they do not have is a
+// scheduler to park on, so the channel operations that would block are named
+// fail-stops rather than wrong answers — see `effs/chan.zig`'s header.
+function zig_tier2(k: Name): never {
+  return die(`${Bend.name_key(k)} needs the native (cpu) tier`);
+}
+
+// The effect sources `zig_lib` prints ahead of the program, concatenated the
+// way the C lane concatenates `effs/<name>.c`: every one of them is a
+// definition in the module, not an `extern "env"` declaration, so the module
+// links on its own. The pointer/length shape they take keeps the ABI free of
+// Zig types: a host reads a `Uint8Array` view over the wasm memory and decodes
+// it as UTF-8.
+function zig_eff_prelude(): string {
+  // The two `String` constructor tags, which `io_bytes` needs to walk the
+  // `SNil`/`SCon` chain the emitter builds for a computed String (MB-11).
+  const s0 = zig_tag("SNil");
+  const scon = zig_tag("SCon");
+  // `IO.args` answers an ordinary `List<String>`, so its `Nil`/`Con` tags are
+  // the book's, not the `SNil`/`SCon` pair a String's bytes use. The runtime's
+  // `io_args_term` takes them as arguments because only the emitter knows
+  // them; this thunk bakes them in so the `ZIG_EFF` entry is a plain call.
+  const nil = zig_tag("Nil");
+  const con = zig_tag("Con");
+  // `IO.random_u32` answers a `Result`, not a bare `U32` (`base.bend` says
+  // `IO(Result<&1, &1, U32 & String, U32>)`), so its thunk builds the book's
+  // success constructor. `effs/random_u32.c` wraps its word in `io_res`, which
+  // is `Done` when the syscall succeeded; the Zig lane's entropy source has no
+  // error return at all (`std.Io.random` panics on a host with none, and the
+  // freestanding import has no errno to carry), so the arm is always `Done`.
+  // Answering the bare `.u32` made a `match` on the Result read a term that is
+  // neither `Done` nor `Fail` — the Fail arm — so a successful draw printed as
+  // a failure.
+  const done = zig_tag("Done");
+  // The rest of the book's constructors an effect has to build: `Fail` and
+  // `Tuple` are the two halves of a `Result` and of the `(handle, Result)` a
+  // file effect threads through, and `heap.check`'s `Done` is above. They are
+  // named as constants beside the sources rather than threaded through every
+  // thunk, because more than one effect builds them (see `effs/io_err.zig`).
+  const fail = zig_tag("Fail");
+  const tuple = zig_tag("Tuple");
+  // The channel family builds four more of the book's constructors: the
+  // `Unit` a `Chan.close` answers, the `Some`/`None` a receive answers, and the
+  // `Ready`/`Wait` a `try_` answers. Baked in here for the same reason the
+  // seven above are — only the emitter knows a tag.
+  const unit = zig_tag("Unit");
+  const some = zig_tag("Some");
+  const none = zig_tag("None");
+  const ready = zig_tag("Ready");
+  const wait = zig_tag("Wait");
+  // One file per effect, in the order the prelude's own comment names them,
+  // after the shared pieces every operating-system effect needs.
+  const eff = (name: string) => fs.readFileSync(
+    new URL(`./effs/${name}.zig`, import.meta.url), "utf8").trimEnd();
+  const sources = ["io_err", "print", "print_err", "write", "random_u32", "now",
+    "args", "heap_check", "sleep", "thread_count", "spawn", "chan",
+    "file_open", "file_close", "file_read", "file_write", "file_size",
+    "socket_close"].map(eff).join("\n\n");
+  return `// Effects
+// =======
+//
+// Every effect that needs no operating system is a DEFINITION in this module:
+// the sources above were concatenated here, the way the C lane concatenates
+// 'effs/<name>.c'. A freestanding module has no imports unless it declares
+// them, so the six that need a host under 'wasm32-freestanding' (a writer for
+// each stream, an entropy source, a clock and argv) declare their own 'env'
+// import inside the freestanding branch of their own file; see
+// tools/run_zig_wasm.mjs. Nothing
+// here is a bare 'extern "env" fn' any more, so a native build needs no
+// 'host.c'.
+
+${sources}
+
+// The book's constructor tags, which only the emitter knows: the two a String
+// uses, the two a List uses, and the three a Result and its fields use.
+const io_tag_snil: u32 = ${s0};
+const io_tag_scon: u32 = ${scon};
+const io_tag_nil: u32 = ${nil};
+const io_tag_con: u32 = ${con};
+const io_tag_done: u32 = ${done};
+const io_tag_fail: u32 = ${fail};
+const io_tag_tuple: u32 = ${tuple};
+const io_tag_unit: u32 = ${unit};
+const io_tag_some: u32 = ${some};
+const io_tag_none: u32 = ${none};
+const io_tag_ready: u32 = ${ready};
+const io_tag_wait: u32 = ${wait};
+
+const io_nl = [1]u8{'\\n'};
+
+// A term that is not a String is a fail-stop at the effect, not an empty
+// write: io_bytes names the failure and this turns it into a trap, so no
+// later effect runs and the host never sees a success value (MB-11).
+fn io_fail(e: anyerror) Term {
+    @panic(err_text(e));
+}
+
+fn io_print_term(t: Term) Term {
+    io_bytes(io_print, t, ${s0}, ${scon}) catch |e| return io_fail(e);
+    io_print(&io_nl, io_nl.len);
+    return Term{ .unit = {} };
+}
+
+fn io_print_err_term(t: Term) Term {
+    io_bytes(io_print_err, t, ${s0}, ${scon}) catch |e| return io_fail(e);
+    io_print_err(&io_nl, io_nl.len);
+    return Term{ .unit = {} };
+}
+
+fn io_write_term(t: Term) Term {
+    io_bytes(io_write, t, ${s0}, ${scon}) catch |e| return io_fail(e);
+    return Term{ .unit = {} };
+}
+
+fn io_random_u32_term() Term {
+    return zig_ctrn(${done}, &.{.{ .u32 = io_random_u32() }});
+}
+
+fn io_args_eff() Term {
+    return io_args_term(${nil}, ${con});
+}
+`;
+}
+
+function zig_nest(s: string, n: number): string {
+  return s.replace(/\n/g, "\n" + " ".repeat(n));
+}
+
+function zig_lines(s: string, n: number): string {
+  const pad = " ".repeat(n);
+  return s.split("\n").map((l) => pad + l).join("\n");
+}
+
+// Closure functions and their static environments, one pair per closure site,
+// collected while a def is emitted and printed after every def. A closure body
+// can hold another lambda, so the list is drained until it stops growing.
+let ZIG_CLOS: string[] = [];
+let ZIG_SITE = 0;
+
+// The defs whose tail calls TRANSITIVELY reach a closure application, computed
+// the way `js_lib` computes its `jumps` set: `graph_close` seeded with
+// `Clo~apply` over the tail-call edges. Such a def is printed as a `Step` body
+// (`fn bend_k__body(...) Step`) with a `run_val` in its outer pair, because a
+// tail call inside it may be a closure application — and the trampoline that is
+// already running has to be able to CONTINUE that step. A `Term`-returning body
+// can only nest it: `js_tail_closure`'s `bounce` tail calls `apply`, whose tail
+// call is the closure `x => bounce(p)`, so every turn of the recursion went
+// `bounce -> apply -> run_loop -> closure -> bounce` and wasm's fixed stack gave
+// out at 10^6 turns. `js_call` has the same rule from the other side: `$$k` is
+// `run_loop($k(...))` exactly when `jumps.has(k)`.
+//
+// A def that is a `$pc` loop keeps its `Term` body (a loop arm that leaves the
+// cycle is an ordinary call, which is what the loop prints today), so it is
+// neither a source nor a target of the Step rule; a tail call to one settles
+// into a value, exactly as before.
+let ZIG_JUMPS: Set<Name> = new Set();
+
+function zig_jump_defs(): Set<Name> {
+  const edges: Name[][] = [];
+  for (const [k, d] of done_defs(fun_runs)) {
+    if (intr_of(k) !== undefined || def_foreign(d) || loop_of(k).length > 0) {
+      continue;
+    }
+    const h = fun_of(k).h;
+    if (h === null) {
+      continue;
+    }
+    term_any(h, (s, tail) => {
+      const c = tail ? term_spine(s).k : null;
+      if (c !== null) {
+        edges.push([c, k]);
+      }
+      return false;
+    });
+  }
+  return graph_close(new Set<Name>([CLO_APPLY]), edges);
+}
+
+// zig_step_call prints a tail call to a def in `ZIG_JUMPS` as its Step body, so
+// the running trampoline continues it. `null` for anything else — an effect, an
+// intrinsic, a `$pc` loop, a foreign def — which the caller prints as a value.
+function zig_step_call(sc: Scope, k: Name, xs: HTerm[]): string | null {
+  if (!ZIG_JUMPS.has(k) || intr_of(k) !== undefined
+    || ZIG_EFF[Bend.name_key(k)] !== undefined) {
+    return null;
+  }
+  const tld = tld_of(k);
+  if (!done_live(tld) || def_foreign(tld) || loop_of(k).length > 0) {
+    return null;
+  }
+  return `${name_id("bend_", k)}__body(${xs.map((a) => zig_expr(sc, a)).join(", ")})`;
+}
+
+// zig_step prints a term as a `Step`, which is what a closure function returns:
+// applying a closure is a tail step the trampoline continues, and anything else
+// settles into a value.
+function zig_step(sc: Scope, tm: HTerm, ty0: HTerm | null): string {
+  const [x, ty] = ty_peel(tm, ty0);
+  const m = term_spine(x);
+  if (m.k === CLO_APPLY) {
+    return `return run_clo(${zig_expr(sc, m.xs[0])}, ${zig_expr(sc, m.xs[1])});`;
+  }
+  const z = m.k === null ? null : zig_step_call(sc, m.k, m.xs);
+  if (z !== null) {
+    return `return ${z};`;
+  }
+  return `return .{ .value = ${zig_nest(zig_expr(sc, x, ty), 4)} };`;
+}
+
+// zig_lam turns a lambda into a `Term{ .clo = … }`: a synthesised Zig function
+// of `(env, Term) Step` plus the environment it closes over.
+//
+// Each CREATION gets its own environment: the creation point is
+// `zig_clo_env(zig_lam_N, &.{…})`, which allocates a fresh heap block and
+// copies the captures into it (MB-07). Two closures made at the same site no
+// longer share a box, and a zero-capture closure stores `NO_ENV`, never
+// `undefined`. The block is never released eagerly: a `Clo` can be stored,
+// copied, passed and applied many times, so its last use is not visible here.
+// It lives to the end of the entry, where `zig_entry`'s `reset` reclaims it.
+function zig_lam(sc: Scope, x: Of<"Lam">, ty0: HTerm | null): string {
+  const all = ty_all(ty0);
+  const o = term_open(x);
+  const id = ZIG_SITE++;
+  const F = `zig_lam_${id}`;
+  // what the body still uses of what the enclosing scope bound. A binder is
+  // named by `FL.names`, but a match's SCRUTINEE alias is named by the probe
+  // itself (`probe(s)` is called with the Zig name as its `k`), and it is
+  // never in `FL.names` — so a closure that captures the scrutinee was emitted
+  // with an empty environment and referenced a local it could not see
+  // (`use of undeclared identifier '_n_0'`, js_loop_capture). Take the uses
+  // from the TERM, the way `js_expr`'s Lam case does, and resolve each free
+  // index to the name the enclosing scope actually wrote: `FL.names` first,
+  // then the probe's own `k` when that is a local this scope declared.
+  const used = term_uses(o.b);
+  const caps: [number, string][] = [];
+  const capped = new Set<string>();
+  const cap = (i: number, n: string | undefined) => {
+    if (n === undefined || i === o.ps[0].i || capped.has(n)
+      || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(n)
+      || (Bend.pmap_get(used, i) ?? 0) === 0) {
+      return;
+    }
+    capped.add(n);
+    caps.push([i, n]);
+  };
+  for (const [i, n] of [...FL.names]) {
+    cap(i, n);
+  }
+  for (const [i, n] of Bend.pmap_to_array(used)) {
+    if (n > 0 && !FL.names.has(i) && FL.locals.has(PROBES[i]?.k)) {
+      cap(i, PROBES[i].k);
+    }
+  }
+  if (false) console.error("DEFBODY", id, JSON.stringify([...FL.names]), caps.length, Bend.term_show(Bend.term_lower(o.b)));
+  const en = caps.map((_, j) => `zc${id}_${j}`);
+  const saved = new Map<number, string | undefined>();
+  const set = (i: number, v: string) => {
+    if (!saved.has(i)) {
+      saved.set(i, FL.names.get(i));
+    }
+    FL.names.set(i, v);
+  };
+  caps.forEach(([i], j) => set(i, en[j]));
+  set(o.ps[0].i, "x");
+  const body = zig_step(sc, o.b, all.B(o.ps[0]));
+  for (const [i, v] of saved) {
+    if (v === undefined) {
+      FL.names.delete(i);
+    } else {
+      FL.names.set(i, v);
+    }
+  }
+  // The argument slot holds the caller's ONE owner, and every use of it in
+  // the body spends one, exactly as `zig_func`'s Lam slot does: a body that
+  // names `x` twice (the `+s` of `IO.pure` is this slot in CPS) needs a second
+  // owner, or the first use's release frees the block the second use reads.
+  // A body that never names it keeps the owner instead of handing it back
+  // (`_ = x;`), which is a leak the entry reset reclaims, never a use-after-
+  // free.
+  const xuses = rest_use([o.b], o.ps[0]);
+  const fn = [caps.length === 0 ? "    _ = env;"
+    : "    const e: [*]const Term = @ptrCast(@alignCast(env));",
+  ...xuses === 0 ? ["    _ = x;"] : zig_dup("x", xuses),
+  ...caps.map((_, j) => `    const ${en[j]} = e[${j}];`),
+  zig_lines(body, 4)].join("\n");
+  ZIG_CLOS.push(`fn ${F}(env: *anyopaque, x: Term) anyerror!Step {\n${fn}\n}`);
+  // The environment block is the maker's job, so the creation point is one
+  // call whatever the surrounding indentation is — and it is the same call for
+  // a closure that captured nothing.
+  return `zig_clo_env(${F}, &.{${caps.map(([, n]) => n).join(", ")}})`;
+}
+
+// zig_mat_clo is a Mat in EXPRESSION position: a match that has not been
+// handed its scrutinee yet, because the annotation kept the application
+// (`{(\{LT: …}) : (Cmp) -> (U32)}(x)`). The C lane builds a closure there
+// (`emit_clo`) and the JS lane builds `(x) => { … }` — the match IS a function
+// of one argument — so the Zig lane builds the same closure: one site function
+// whose body is the match, walked in tail position with `x` as the scrutinee
+// slot, settling as a `Step` through `zig_step` instead of a `Term`. Applying
+// it goes through the trampoline like every other closure.
+//
+// The captures are `zig_lam`'s: what the match still uses of what the
+// enclosing scope bound. The scrutinee is not among them — it is the argument
+// the closure waits for.
+function zig_mat_clo(sc: Scope, x: HTerm, ty0: HTerm | null): string {
+  const id = ZIG_SITE++;
+  const F = `zig_lam_${id}`;
+  const used = term_uses(x);
+  const caps: [number, string][] = [];
+  const capped = new Set<string>();
+  const cap = (i: number, n: string | undefined) => {
+    if (n === undefined || capped.has(n)
+      || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(n)
+      || (Bend.pmap_get(used, i) ?? 0) === 0) {
+      return;
+    }
+    capped.add(n);
+    caps.push([i, n]);
+  };
+  for (const [i, n] of [...FL.names]) {
+    cap(i, n);
+  }
+  for (const [i, n] of Bend.pmap_to_array(used)) {
+    if (n > 0 && !FL.names.has(i) && FL.locals.has(PROBES[i]?.k)) {
+      cap(i, PROBES[i].k);
+    }
+  }
+  const en = caps.map((_, j) => `zc${id}_${j}`);
+  const saved = new Map<number, string | undefined>();
+  caps.forEach(([i], j) => {
+    if (!saved.has(i)) {
+      saved.set(i, FL.names.get(i));
+    }
+    FL.names.set(i, en[j]);
+  });
+  const body: string[] = [];
+  zig_func(sc, x, ty0, ["x"], null, body, zig_step);
+  for (const [i, v] of saved) {
+    if (v === undefined) {
+      FL.names.delete(i);
+    } else {
+      FL.names.set(i, v);
+    }
+  }
+  const fn = [caps.length === 0 ? "    _ = env;"
+    : "    const e: [*]const Term = @ptrCast(@alignCast(env));",
+  ...caps.map((_, j) => `    const ${en[j]} = e[${j}];`),
+  zig_lines(body.join("\n"), 4)].join("\n");
+  ZIG_CLOS.push(`fn ${F}(env: *anyopaque, x: Term) anyerror!Step {\n${fn}\n}`);
+  return `zig_clo_env(${F}, &.{${caps.map(([, n]) => n).join(", ")}})`;
+}
+
+// zig_word reads the 32-bit word out of the one field of a `U32` or `F32`
+// constructor: the field is a `Word(32n)`, which this lane holds as a `u32`, so
+// the word IS the term. `zig_u32` is the runtime's own reader for it, so the
+// emitted text does not depend on the `Term` layout. Answers null when the
+// constructor is not the one-field wrapper, which leaves the caller to the
+// ordinary `zig_ctrn` path.
+function zig_word(sc: Scope, x: Of<"Ctr">): string | null {
+  const f = ctr_flds(x);
+  return f.length === 1
+    ? `zig_u32(${zig_nest(zig_expr(sc, f[0]), 4)})` : null;
+}
+
+// zig_expr walks the checked term graph and prints a Zig expression. There is
+// no stack layout here: every value is a Term, so a let is a block and a call
+// is a call. Anything outside this slice dies by name instead of emitting
+// something that happens to compile.
+function zig_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
+  const [x, ty] = ty_peel(tm, ty0);
+  switch (x.$) {
+    case "Var": {
+      return FL.names.get(x.i) ?? x.k;
+    }
+    case "Ref":
+    case "App": {
+      const m = term_spine(x);
+      if (m.k === CLO_APPLY) {
+        // a call of a Term that is not a known def: run it through the
+        // trampoline rather than calling it, as the JS lane does
+        return `run_val(run_clo(${zig_expr(sc, m.xs[0])}, ${zig_expr(sc, m.xs[1])}))`;
+      }
+      if (m.k !== null) {
+        return zig_call(sc, m.k, m.xs);
+      }
+      if (m.t.$ === "Ref" && ZIG_EFF[Bend.name_key(m.t.k)] !== undefined) {
+        // A tier-1 effect is applied to one fewer argument than its def has
+        // doms: the continuation is the last one, and the Zig lane has no IO
+        // runtime to hand it to. `zig_call` emits the host call eagerly.
+        return zig_call(sc, m.t.k, m.args);
+      }
+      // An intrinsic is not a def that runs, so term_spine leaves m.k null
+      // and hands back the args; the JS lane calls it here too. `intr_of`
+      // answers undefined when this lane has no `ZIG` text for the op — and
+      // that is NOT a gap: the base.bend body is what runs, exactly as it
+      // does on the JS lane, so the call below is the ordinary def call
+      // (`Map.bit`, `U32.pow`, `U32.popcount`).
+      const ops = m.t.$ === "Ref" && OPERATIONS[m.t.k] !== undefined;
+      const it = ops ? intr_of(m.t.k) : undefined;
+      if (it !== undefined && m.args.length !== fun_of(m.t.k).live.length) {
+        return die("the zig target does not handle a partial application yet");
+      }
+      // A def applied to fewer arguments than it takes: the value is the same
+      // closure a lambda makes, built now, with a synthesised body that waits
+      // for the rest. `call_eta` is the JS lane's own rule (`js_expr` reaches
+      // it the same way), so both lanes build the same curried closure and the
+      // Zig one is a plain `zig_clo_env` over `zig_lam` — no new mechanism.
+      const eta = call_eta(x);
+      if (eta !== null) {
+        return zig_expr(sc, eta, ty);
+      }
+      // An application whose arguments are all dead is vacuous: an erased
+      // Type argument is not a runtime value, so the value is the function
+      // itself. `js_expr` takes `m.h` here for the same reason; requiring an
+      // `App` keeps a bare Ref, which has no argument to drop, out of it.
+      if (x.$ === "App" && m.args.length === 0 && m.t.$ !== "Ref") {
+        return zig_expr(sc, m.h, ty);
+      }
+      if (ops) {
+        // `Array.new` needs the words-per-element count, which only the type
+        // knows; js_expr appends the same literal for the same reason.
+        return zig_call(sc, m.t.k, it !== undefined && it.C === null
+          ? [...m.args, Bend.Lit("U32", lay_arr(lay_el(m.all[0])).lgs)]
+          : m.args);
+      }
+      return die("the zig target does not handle a partial application yet");
+    }
+    case "Ctr": {
+      // A wrapper whose 32-bit field is not a literal chain — `U32{w}` with `w`
+      // the word a match bound. This lane holds a word as a `u32`, not as a
+      // `WCon` chain (runtime.zig: `word_to_u32`/`u32_to_word` are deliberately
+      // absent), so the constructor IS the scalar: `Term{ .u32 = w }`, the same
+      // shape a U32 literal takes, never a heap node. `zig_ctrn(U32, &.{w})`
+      // built a `.ctr` that `U32.show` then read `.u32` off — the tag — which is
+      // the row of fives #78 started from.
+      if (x.k === "U32" || x.k === "F32") {
+        const f32 = x.k === "F32";
+        const u = Bend.u32_from_term(x, f32 ? "F32" : "U32");
+        const w = u !== null ? String(u) : zig_word(sc, x);
+        if (w !== null) {
+          return f32 ? `Term{ .f32 = f32_from_bits(${w}) }`
+            : `Term{ .u32 = ${w} }`;
+        }
+      }
+      if (x.k === "Nat" || x.k === "Succ" || x.k === "Zero") {
+        const [b, n] = nat_peel(x);
+        if (b === null) {
+          return `Term{ .nat = ${n} }`;
+        }
+        if (x.k === "Nat") {
+          return die("the zig target does not handle a computed Nat constructor yet");
+        }
+        // a computed Nat is a u64 here, so Succ{acc} is acc plus one
+        const e = zig_nest(zig_expr(sc, b), 4);
+        return `Term{ .nat = ${e}.nat + ${n} }`;
+      }
+      const flds = ctr_flds(x).map((f) => zig_expr(sc, f));
+      const fs = flds.length === 0 ? "&.{}" : flds.length === 1
+        ? `&.{${flds[0]}}` : `&.{ ${flds.join(", ")} }`;
+      // The node is a value (`Term.ctr` is a `Ctr`, not a pointer) and the
+      // fields are COPIED into a heap block by `zig_ctrn`, so the slice never
+      // points at this frame's temporary. A zero-field constructor is rodata.
+      return `zig_ctrn(${zig_tag(x.k)}, ${fs})`;
+    }
+    case "Let": {
+      const o = term_open(x);
+      const live = let_live(x);
+      const ns = o.ps.map((p) => name_local(sc, p.k));
+      const decls: string[] = [];
+      o.ps.forEach((p, j) => {
+        const v = live[j] ? zig_expr(sc, x.v[j]) : null;
+        if (v !== null) {
+          decls.push(`const ${ns[j]} = ${zig_nest(v, 4)};`);
+          decls.push(...zig_dup(ns[j], rest_use([o.b], p)));
+        }
+        FL.names.set(p.i, live[j] ? ns[j] : "Term{ .unit = {} }");
+      });
+      const b = zig_nest(zig_expr(sc, o.b, ty), 4);
+      const lab = "blk" + String(ZIG_BLK++);
+      return decls.length === 0 ? b
+        : `${lab}: {\n${decls.map((l) => zig_lines(l, 4)).join("\n")}\n`
+          + `    break :${lab} ${b};\n}`;
+    }
+    case "Lit": {
+      if (x.k === "U32") {
+        return `Term{ .u32 = ${x.v} }`;
+      }
+      if (x.k === "Nat") {
+        return `Term{ .nat = ${x.v} }`;
+      }
+      if (x.k === "F32") {
+        return `Term{ .f32 = f32_from_bits(${x.v}) }`;
+      }
+      if (x.k === "String") {
+        return `Term{ .str = ${zig_text(x.v as string)} }`;
+      }
+      return die(`the zig target does not handle a ${x.k} literal yet`);
+    }
+    case "Mat": {
+      return zig_mat_clo(sc, x, ty);
+    }
+    case "Lam": {
+      // An ERASED binder (`-R` of `IO(A)`, a `Type` argument) has no runtime
+      // value, so it is not a closure layer: the JS lane binds `null` and
+      // walks straight into the body (`js_expr`'s `!fun_live` case), and
+      // `zig_func` skips it in tail position for the same reason. Emitting a
+      // layer here gave every eta-expanded `IO` value one layer MORE than the
+      // JS lane has, and `IO.bind`'s single `run_clo(m, kont)` then filled
+      // that erased layer instead of running the action: `map_bit_native`
+      // printed nothing and `array_fork_unshare` lost its second `do` block.
+      if (!fun_live(x, ty)) {
+        const o = term_open(x);
+        FL.names.set(o.ps[0].i, "Term{ .unit = {} }");
+        return zig_expr(sc, o.b, ty_all(ty).B(DUMMY));
+      }
+      return zig_lam(sc, x, ty);
+    }
+    case "Efq": {
+      return die(`the zig target does not handle ${x.$} yet`);
+    }
+    default: {
+      return die(`the zig target does not handle ${x.$} yet`);
+    }
+  }
+}
+
+// zig_intr fills an intrinsic's ZIG text. That text is an EXPRESSION, and a
+// `$0` written twice runs its argument's expression — and maybe its
+// allocation, and its release — twice. `Nat.sub` is the shape that bites:
+// `zig_natt(if (zig_nat($0) < zig_nat($1)) 0 else zig_nat($0) - zig_nat($1))`
+// writes `$0` twice, so `Nat.sub(List.length(xs), 1n)` emitted
+// `bend_List_length(xs)` in BOTH the test and the branch. `List.length`
+// RELEASES the list it is handed (a Bend value is linear, `zig_match` spends
+// its scrutinee), so the one owner was spent twice and the heap latched
+// `ERR_DOUBLE_FREE` on `list_rebox_sum`. A use count taken from the TERM —
+// which is what `rest_use`/`zig_dup` count, and rightly so, because two arms of
+// one match are one use — cannot see the second mention, so the fix belongs
+// here: a placeholder the text mentions more than once is bound ONCE to a
+// `blk:` local and the local is read instead. The argument is then evaluated
+// exactly as often as its term has uses, which is one, and a read of a local
+// spends nothing. `Array`'s ops are one runtime call for the same reason (see
+// the `Array` table); this makes the rule hold for every op, not just those.
+function zig_intr(z: string, xs: string[]): string {
+  const reps = xs.map((_, i) => i).filter((i) =>
+    (z.match(new RegExp("\\$" + String(i), "g")) ?? []).length > 1);
+  if (reps.length === 0) {
+    return tpl(z, xs);
+  }
+  const lab = "blk" + String(ZIG_BLK++);
+  const ns = xs.slice();
+  const lines = reps.map((i) => {
+    const n = `${lab}_a${i}`;
+    ns[i] = n;
+    return `const ${n} = ${zig_nest(xs[i], 4)};`;
+  });
+  lines.push(`break :${lab} ${zig_nest(tpl(z, ns), 4)};`);
+  return `${lab}: {\n${zig_lines(lines.join("\n"), 4)}\n}`;
+}
+
+// zig_call is a direct call. A def in a tail cycle takes its cycle's widest
+// arity, one slot per loop variable as js_def gives one per $i, so a call to a
+// narrower def in the same cycle pads with a unit.
+function zig_call(sc: Scope, k: Name, args: HTerm[]): string {
+  const xs = args.map((a) => zig_expr(sc, a));
+  const eff = ZIG_EFF[Bend.name_key(k)];
+  if (eff !== undefined) {
+    return `${eff}(${xs.join(", ")})`;
+  }
+  const it = intr_of(k);
+  if (it) {
+    const z = it.ZIG;
+    if (z === undefined) {
+      return die(`the zig target does not handle the intrinsic ${k} yet`);
+    }
+    // `$N`/`$C`/`$H` are `SNil`/`SCon`/`Chr`, the three tags a String
+    // intrinsic needs to walk either shape of a String. `$L`/`$E`/`$G` are the
+    // three `Cmp` constructors and `$M`/`$O` are `Some`/`None`, the two a
+    // `Maybe` needs: a `Cmp` and a `Maybe` are ordinary ADTs here, so an
+    // intrinsic that answers one has to build a `.ctr` with the book's tag.
+    return zig_intr(z, xs).replaceAll("$T", String(zig_tag("True")))
+      .replaceAll("$F", String(zig_tag("False")))
+      .replaceAll("$S", String(zig_tag("Tuple")))
+      .replaceAll("$N", String(zig_tag("SNil")))
+      .replaceAll("$C", String(zig_tag("SCon")))
+      .replaceAll("$H", String(zig_tag("Chr")))
+      .replaceAll("$L", String(zig_tag("LT")))
+      .replaceAll("$E", String(zig_tag("EQ")))
+      .replaceAll("$G", String(zig_tag("GT")))
+      .replaceAll("$M", String(zig_tag("Some")))
+      .replaceAll("$O", String(zig_tag("None")));
+  }
+  const loop = loop_of(k);
+  if (loop.length > 0) {
+    const arity = Math.max(...loop.map((d) => fun_of(d).live.length));
+    while (xs.length < arity) {
+      xs.push("Term{ .unit = {} }");
+    }
+  }
+  return `${name_id("bend_", k)}(${xs.join(", ")})`;
+}
+
+// A tail cycle's loop context: the cycle, this def's arm of the $pc switch,
+// the loop variable of each argument slot, and which slots a tail call assigns.
+type ZigLoop = {
+  loop: Name[];
+  at: number;
+  pc: boolean;
+  vars: string[];
+  assigned: Set<number>;
+};
+
+let ZIG_UID = 0;
+
+// The counter behind a `Let`'s `blk:` label. A `Let` nests inside another
+// `Let`'s expression (`blk: { ... break :blk blk: { ... } }`), and Zig refuses
+// a label redefined in a nested block — `redefinition of label 'blk'` on
+// `string_contains_lent`, whose two `ab`/`ba` binders sit in one expression.
+// One counter per def (reset with `ZIG_UID`) makes every label distinct.
+let ZIG_BLK = 0;
+
+// uses_of counts how many times a bound name is used as a VALUE in the Zig an
+// arm emitted — a use that spends the one owner the binding holds. A mention
+// that is a FIELD READ of the same value (`x.ctr.tag`, `x.ctr.flds[2]`,
+// `x.nat`) is not a second use: a match names its scrutinee several times and
+// spends it once. `heap_release(x)` IS a use (it spends the local's owner);
+// `heap_retain(x)` is not (it adds one). This is the count `zig_dup` needs, and
+// it is taken from the emitted text because a def body that opens with a match
+// has no `Var` probe for its parameters — the emitter passes them positionally.
+function uses_of(name: string, text: string): number {
+  const re = new RegExp(`\\b${name}\\b(?!\\s*\\.)`, "g");
+  let n = 0;
+  for (const m of text.matchAll(re)) {
+    const before = text.slice(Math.max(0, m.index - 16), m.index);
+    if (/heap_retain\(\s*$/.test(before)) {
+      continue;
+    }
+    n += 1;
+  }
+  return n;
+}
+
+// zig_dup gives a value as many owners as it has USES. A Bend value has one
+// owner when it is produced — `zig_ctrn` copies the fields into a heap block
+// and that block takes the one — and every use of a name that CONSUMES it (a
+// match, a call, a copy into a field block) spends one. A `+` (Many) binder is
+// the same value under two names, so the second name needs a second owner:
+// that is the `heap_retain` MB-04/MB-05 were missing. `n` is the use count; the
+// binding itself already holds one owner, so `n - 1` retains are enough, and
+// `n = 0` means nothing will ever consume it, so the one owner is handed back
+// (MB-05's `_ = f;`, which dropped a block without a release).
+function zig_dup(name: string, n: number): string[] {
+  if (n === 0) {
+    return [`heap_release(${name});`];
+  }
+  return [...Array(n - 1).keys()].map(() => `heap_retain(${name});`);
+}
+
+// zig_open binds a let's values to Zig constants, as js_open does, and hands
+// back the let's body. It is the tail-position form; zig_expr has the block
+// form for a let inside an expression.
+function zig_open(sc: Scope, x: Of<"Let">, out: string[]): HTerm {
+  const o = term_open(x);
+  let_live(x).forEach((on, j) => {
+    if (!on) {
+      FL.names.set(o.ps[j].i, "Term{ .unit = {} }");
+      return;
+    }
+    const n = name_local(sc, o.ps[j].k);
+    out.push(`const ${n} = ${zig_nest(zig_expr(sc, x.v[j]), 4)};`);
+    out.push(...zig_dup(n, rest_use([o.b], o.ps[j])));
+    FL.names.set(o.ps[j].i, n);
+  });
+  return o.b;
+}
+
+// zig_func walks a def body, or a match arm, in tail position, as js_func
+// does: a Lam binds the next argument slot, a Mat scrutinizes the first one,
+// and the term left over is either a return or a tail jump inside the loop.
+// The argument slots are threaded exactly as js_func threads them, because a
+// match's scrutinee is its first slot.
+//
+// `ret` is how a closure body settles: a def body answers a `Term`, a closure
+// body answers a `Step` (`zig_step`), so the leftover term is printed by the
+// caller's rule instead of the def's `return`. null is the def body.
+function zig_func(sc: Scope, tm: HTerm, ty0: HTerm | null, args: string[],
+  lc: ZigLoop | null, out: string[],
+  ret: ((sc: Scope, x: HTerm, ty: HTerm | null) => string) | null = null): void {
+  const [x, ty] = ty_peel(tm, ty0);
+  const tail = (x: HTerm, ty: HTerm | null): string => ret === null
+    ? `return ${zig_expr(sc, x, ty)};` : ret(sc, x, ty);
+  if (mat_head(x)) {
+    if (args.length === 0) {
+      die("the zig target does not handle a match with no scrutinee slot yet");
+    }
+    return zig_match(sc, x, ty, args, lc, out, ret);
+  }
+  if (args.length === 0 && fun_live(x, ty)) {
+    return void out.push(tail(x, ty));
+  }
+  if (x.$ === "Lam") {
+    const all = ty_all(ty);
+    const [e, ...rest] = all.q.$ !== "None" ? args : ["", ...args];
+    const o = term_open(x);
+    const k = e !== "" && FL.locals.has(e) ? e : name_local(sc, x.k);
+    FL.names.set(o.ps[0].i, k);
+    // A slot bound here holds the caller's one owner, and every use of it
+    // spends one: `uses - 1` retains make the count right, and `uses = 0`
+    // hands the owner back instead of dropping it (MB-05). The count comes
+    // from the TERM, so two arms of one match — only one of which runs — are
+    // one use, not two; a text count would retain for both and leak the
+    // surplus, which is what turned `queens` red.
+    const uses = rest_use([o.b], o.ps[0]);
+    if (e === "") {
+      // An erased (`None`) binder has no slot and no runtime value, so it has
+      // no owner: neither a retain nor the `uses = 0` release below applies,
+      // and a release would name a local that was never declared. The JS lane
+      // binds the same binder to `null`; the unit Term is the Zig spelling of
+      // that, and it compiles if the body ever mentions the name.
+      FL.names.set(o.ps[0].i, "Term{ .unit = {} }");
+      return zig_func(sc, o.b, all.B(o.ps[0]), rest, lc, out, ret);
+    }
+    if (k !== e) {
+      // The arm's own name for its first slot: `const k = e;` ALIASES the
+      // value, it does not copy it, so the alias itself is `e`'s one owner.
+      if (uses === 0) {
+        return zig_func(sc, o.b, all.B(o.ps[0]), rest, lc, out, ret);
+      }
+      out.push(`const ${k} = ${e};`);
+    }
+    out.push(...zig_dup(k, uses));
+    return zig_func(sc, o.b, all.B(o.ps[0]), rest, lc, out, ret);
+  }
+  if (x.$ === "Let" || args.length > 0) {
+    return zig_func(sc, x.$ === "Let" ? zig_open(sc, x, out)
+      : term_eta(x, ty!, 1), ty, args, lc, out, ret);
+  }
+  const ck = term_spine(x);
+  if (ck.k !== null) {
+    memo(FL.tails, sc.seg.def, () => new Set()).add(ck.k);
+  }
+  const at = lc === null || ck.k === null ? -1 : lc.loop.indexOf(ck.k);
+  if (at >= 0 && lc !== null) {
+    ck.xs.forEach((a, i) => {
+      lc.assigned.add(i);
+      out.push(`${lc.vars[i]} = ${zig_expr(sc, a)};`);
+    });
+    if (lc.pc) {
+      out.push(`pc = ${at};`);
+    }
+    return void out.push("continue;");
+  }
+  out.push(tail(x, ty));
+}
+
+// zig_match prints a Mat as a switch on the scrutinee's tag, one arm per case,
+// binding the arm's fields. The scrutinee is the match's first argument slot,
+// as in js_match. Each arm is walked in tail position, so an arm that tail
+// calls inside the loop continues it instead of returning.
+function zig_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[],
+  lc: ZigLoop | null, out: string[],
+  ret: ((sc: Scope, x: HTerm, ty: HTerm | null) => string) | null = null): void {
+  if (x.$ === "Efq") {
+    return void out.push("unreachable;");
+  }
+  const s = args[0];
+  const self = probe(s);
+  const { adt, rows } = mat_rows(sc, x, ty, self);
+  if (adt.k === "IO.OP") {
+    return die("the zig target does not handle effects yet");
+  }
+  const rest = args.slice(1);
+  // `pre` runs before the arm body: the field bindings, then the release of
+  // the scrutinee's field block. A Bend value is linear, so a constructor is
+  // spent once its fields have been copied out — that is the whole reason the
+  // heap reuses cells instead of growing without bound.
+  //
+  // A field the arm NAMES is LIFTED: `const f = s.ctr.flds[j]` takes the field
+  // out of the block and `heap_retain(f)` gives the local the owner that the
+  // block's release is about to take back, so the local stays whole. A field
+  // the arm never names is not lifted at all — the block's release frees it,
+  // which is MB-05's `_ = f;` with the release that discard was missing. The
+  // arm consumes its first slot AT MOST ONCE (an alias, a nested match, a tail
+  // call), so one lift and one retain is the exact count.
+  const arm = (h: HTerm, fs: string[],
+    pre: (body: string) => string[] = () => []): string => {
+    const lines: string[] = [];
+    // An arm is a nested scope, but the name counter is DEF-wide: a fresh
+    // map here restarts it at 0, so a Let inside the arm mints `_p_0` while
+    // an enclosing scope already declared `_p_0` (#80). Sharing the counter
+    // makes every binder in the def distinct, whether it comes from a Let,
+    // a Lam slot or a Ctr arm.
+    const fx = sc;
+    zig_func(fx, h, null, [...fs, ...rest], lc, lines, ret);
+    const body = lines.join("\n");
+    return [...pre(body), body].join("\n");
+  };
+  // `at` names the expression a field is read from and `owned` says whether
+  // that expression already answers ONE owner of it. A constructor's field is
+  // read out of the block the scrutinee owns (`s.ctr.flds[j]`), so the arm
+  // needs `u` retains and the scrutinee's release takes one back; an Array
+  // match helper (`array_leaf_item`/`array_low`/`array_high`) hands back a
+  // value the caller owns, so `u - 1` retains make up the count.
+  const lift = (h: HTerm, body: string, s: string, fs: string[],
+    at: (j: number) => string = (j) => `${s}.ctr.flds[${j}]`,
+    owned = false): string[] => {
+    const out: string[] = [];
+    const top = term_strip(h);
+    const o = top.$ === "Lam" ? term_open(top) : null;
+    fs.forEach((f, j) => {
+      if (!new RegExp(`\\b${f}\\b`).test(body)) {
+        return;
+      }
+      // The count is the arm's own use of the field it was handed, taken from
+      // the TERM: two arms of a nested match are one use, not two.
+      const u = o !== null && o.ps[j] !== undefined
+        ? Math.max(1, rest_use([o.b], o.ps[j])) : 1;
+      out.push(`const ${f} = ${at(j)};`,
+        ...Array(owned ? u - 1 : u).fill(`heap_retain(${f});`));
+    });
+    out.push(`heap_release(${s});`);
+    return out;
+  };
+  if (rows !== null) {
+    if (adt.k !== "Nat" && adt.k !== "U32" && adt.k !== "F32") {
+      return die(`the zig target does not handle a ${adt.k} match yet`);
+    }
+    const word = adt.k === "Nat" ? `${s}.nat`
+      : adt.k === "F32" ? `f32_bits(${s}.f32)` : `${s}.u32`;
+    const chain = rows.map(([h, bits, val, flds]) => {
+      const cond = bits >= 32 ? `${word} == ${val}`
+        : bits > 0 ? `(${word} & ${2 ** bits - 1}) == ${val}` : null;
+      // A row's field is what the arm's binder is applied to. A Nat row hands
+      // out the scrutinee less its level; a U32 or F32 row hands out the WORD,
+      // because this lane holds a word as a `u32` and has no `WCon` chain to
+      // hand out (runtime.zig: `word_to_u32`/`u32_to_word` are deliberately
+      // absent). A literal row binds nothing, so `flds` is 0 there and the
+      // slice is empty either way. Passing no field for a U32/F32 row left the
+      // arm's binder unapplied, so `U32{w}` was emitted as a CLOSURE and
+      // `U32.show` read `.u32` off it (#78).
+      const fs = adt.k === "Nat"
+        ? [`Term{ .nat = ${word} - ${val} }`].slice(0, flds)
+        : [`Term{ .u32 = ${word} }`].slice(0, flds);
+      return [cond, arm(h, fs, () => fs.map((f) => `_ = ${f};`))]
+        as [string | null, string];
+    });
+    const last = chain.pop()!;
+    if (last[0] !== null) {
+      die("the zig target does not handle a match with no default arm yet");
+    }
+    // `} else if (` and not `} if (`: the latter is the same two statements to
+    // Zig but `zig fmt` splits it, so `zig fmt --check` failed on every def with
+    // a two-row Nat match.
+    let text = `{\n${zig_lines(last[1], 4)}\n}`;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const [cond, body] = chain[i];
+      text = `if (${cond}) {\n${zig_lines(body, 4)}\n} else ${text}`;
+    }
+    return void out.push(text);
+  }
+  const arms = mat_ctrs(x, adt);
+  if (adt.k === "Array") {
+    // An Array match is the JS lane's `length === 1` test and its two `slice`
+    // eliminations, NOT a tag switch: the same value reaches this match FLAT
+    // (an `array_new`/`array_set` result, which is what the JS lane has) or
+    // node-shaped (an `ALeaf`/`ANode` literal). `array_is_leaf` answers the
+    // one test both shapes agree on, and the helpers hand back an owned field
+    // for either shape, so `heap_release(s)` below is the only release.
+    const wild = arms.find(([k]) => k === "" || k === "_");
+    const branch = (k: string, gets: string[]): string => {
+      const e = arms.find(([n]) => n === k) ?? wild;
+      if (e === undefined) {
+        return zig_lines(`_ = ${s};`, 4);
+      }
+      const [n, h] = e;
+      if (n === "" || n === "_") {
+        return zig_lines(arm(h, [], () => [`heap_release(${s});`]), 4);
+      }
+      const fs = gets.map((_, j) => `${s}_f${j}`);
+      return zig_lines(arm(h, fs, (body) =>
+        lift(h, body, s, fs, (j) => gets[j], true)), 4);
+    };
+    return void out.push(`if (array_is_leaf(${s})) {\n`
+      + `${branch("ALeaf", [`array_leaf_item(${s})`])}\n} else {\n`
+      + `${branch("ANode", [`array_low(${s})`, `array_high(${s})`])}\n}`);
+  }
+  // A `String` has TWO shapes in this lane: the `SNil`/`SCon` chain the emitter
+  // builds for a computed String, and a `.str` — a literal that did not
+  // desugar, a host edge, or a `show` result. The switch below reads
+  // `.ctr.tag`, which a `.str` does not have, so a String scrutinee is turned
+  // into the chain FIRST by `str_chain_term`. That helper hands a value that
+  // already IS a chain straight back, so the one owner this local holds still
+  // moves to the release below and the arm lifts the same cells; a fresh chain
+  // from a `.str` is reclaimed by the entry reset (nothing can read it after
+  // the entry ends). Without this the arms matched the union's zeroed payload:
+  // `string_algorithms` answered 2 instead of 4.
+  const str = adt.k === "String" ? `${s}_ch` : s;
+  if (str !== s) {
+    out.push(`const ${str} = str_chain_term(${s}, ${zig_tag("SNil")}, `
+      + `${zig_tag("SCon")}, ${zig_tag("Chr")});`);
+  }
+  // A default arm's body is the continuation APPLIED to the scrutinee, so it
+  // takes the scrutinee as its first slot: the C lane hands it `u` and the JS
+  // lane hands it `s`. Passing no slot left the arm's own binders one place to
+  // the left, so `match node kb:` in `Map.upd.go` — a default arm whose body is
+  // `Lam(hi) -> Lam(x) -> Mat(kb)` — bound `hi` to the `x` slot and then had no
+  // slot left for the second match (#120 P4). When the continuation never
+  // names it, `arm_self` strips the binder and the release below is what spends
+  // the scrutinee's one owner, exactly as before.
+  const tail = (h: HTerm): [HTerm, number] => arm_self(h, 1, s, ([p]) => p);
+  const prongs = arms.map(([k, h]) => {
+    if (k === "" || k === "_") {
+      const [w, nf] = tail(h);
+      return nf === 0
+        ? `    else => {\n${zig_lines(arm(w, [], () => [`heap_release(${s});`]), 8)}\n    },`
+        : `    else => {\n${zig_lines(arm(w, [str]), 8)}\n    },`;
+    }
+    const n = ctr_live(FL.book.ctrs[k]).length;
+    const fs = [...Array(n).keys()].map((j) => `${str}_f${j}`);
+    return `    ${zig_tag(k)} => {\n${zig_lines(arm(h, fs, (body) => lift(h, body, str, fs)), 8)}\n    },`;
+  });
+  if (arms.every(([k]) => k !== "" && k !== "_")) {
+    prongs.push("    else => unreachable,");
+  }
+  out.push(`switch (${str}.ctr.tag) {\n${prongs.join("\n")}\n}`);
+}
+
+// zig_region wraps a def in the `__body`/outer pair. It used to open an Array
+// REGION here (`array_mark` on entry, `array_release_to` on the way out unless
+// the result reached an Array). That predicate asked the wrong question — a
+// constructor's `Ctr.flds` block is a slice too — so a def returning a
+// constructor rolled `top` back under its own result and the next `zig_ctrn`
+// handed the same cells out twice. MB-02 shape B replaced it: each field block
+// carries a reference count (`Heap.alloc` / `retain` / `release`), the last
+// release puts the block on its free list, and a block handed back twice is a
+// named fail-stop. There is no region, no `array_mark` and no bulk rollback
+// left, so there is exactly one ownership mechanism.
+//
+// The pair is kept because the trace of a def names `bend_x__body`, which is
+// what `-O Debug` prints when a value read inside it is wrong.
+function zig_region(fn: string, sig: string, params: string[],
+  body: string, step = false): string {
+  const call = `${fn}__body(${params.join(", ")})`;
+  return `fn ${fn}__body(${sig}) ${step ? "Step" : "Term"} {\n${body}\n}\n\n`
+    + `pub fn ${fn}(${sig}) Term {\n`
+    + `    return ${step ? `run_val(${call})` : call};\n}`;
+}
+
+// zig_def prints one pub fn per def, Term in and Term out. A def in a tail
+// cycle becomes the cycle's loop: loop_of groups the cycle (the same Tarjan
+// SCC js_def uses), one arm per def, $pc picking the arm when the cycle holds
+// more than one def. A tail call inside the cycle assigns the loop variables
+// and continues; anything else returns.
+function zig_def(k: Name, def: Bend.Def): string {
+  // An op this lane has no `ZIG` text for is NOT refused: `intr_of` answers
+  // undefined for it exactly as it does on the JS lane, where the base.bend
+  // body is what runs (`Map.bit`, `U32.pow`, `U32.popcount` all have one).
+  // Refusing here was the whole of the three "does not handle the intrinsic"
+  // causes: the emitter named a gap it could have filled from base.bend.
+  if (intr_of(k)) {
+    return "";
+  }
+  if (def_foreign(def)) {
+    // A tier-1 effect is emitted at its call site by `zig_call`; there is no
+    // def to print. A tier-2 effect has no place here at all.
+    if (Bend.name_key(k) in ZIG_EFF) {
+      return "";
+    }
+    return zig_tier2(k);
+  }
+  const sc = scope_new();
+  sc.seg.def = k;
+  const { live, h } = fun_of(k);
+  const loop = loop_of(k);
+  const fn = name_id("bend_", k);
+  const seen = (p: string, text: string) => new RegExp(`\\b${p}\\b`).test(text);
+  if (loop.length === 0) {
+    const params = live.map(([, x]) => name_local(sc, x));
+    const body: string[] = [];
+    const step = ZIG_JUMPS.has(k);
+    zig_func(sc, h!, def.T, params, null, body, step ? zig_step : null);
+    const sig = params.map((p) => `${p}: Term`).join(", ");
+    return zig_region(fn, sig, params, zig_lines(body.join("\n"), 4), step);
+  }
+  const pc = loop.length > 1;
+  const arity = Math.max(...loop.map((d) => fun_of(d).live.length));
+  const params = [...Array(arity).keys()].map((j) => name_local(sc, "a" + j));
+  const vars = [...Array(arity).keys()].map((j) => `p${j}`);
+  const lc: ZigLoop = { loop, at: loop.indexOf(k), pc, vars,
+    assigned: new Set() };
+  const cases = loop.map((d, i) => {
+    // Same counter as the enclosing def, for the same reason as `arm` above:
+    // a loop arm is a nested scope, not a new naming universe (#80).
+    const fx = sc;
+    const { live: dl, h: dh } = fun_of(d);
+    const ps = dl.map(([, x]) => name_local(fx, x));
+    const decls = ps.map((p, j) => `const ${p} = ${vars[j]};`);
+    // Per-arm, because ownership of a slot depends on whether THIS arm
+    // overwrites it. `zig_func` records the slots the arm's tail call assigns.
+    const alc: ZigLoop = { ...lc, assigned: new Set() };
+    const body: string[] = [];
+    zig_func(fx, dh!, tld_of(d).T, ps, alc, body);
+    for (const j of alc.assigned) lc.assigned.add(j);
+    // A slot this arm DOES assign hands the slot's owner to the arm's copy:
+    // the store overwrites the slot and the copy spends that owner, so only
+    // extra uses need a retain (MB-04). A slot it does NOT assign keeps its
+    // owner across the jump, so the copy is a real duplication and needs one
+    // owner per use — otherwise the next iteration copies a spent value.
+    // A slot this arm DOES assign hands its owner to the copy: the store
+    // overwrites the slot and the copy spends that owner, so `zig_func`'s
+    // `uses - 1` is the whole story. A slot it does NOT assign keeps its owner
+    // across the jump, so the copy is a real duplication and needs one owner
+    // per use — otherwise the next iteration copies a spent value (MB-04).
+    const text = body.join("\n");
+    const pre = ps.flatMap((p, j) => alc.assigned.has(j)
+      ? [] : Array(uses_of(p, text)).fill(`heap_retain(${p});`));
+    return [...decls, ...pre, ...body].join("\n");
+  });
+  const decls = vars.map((v, j) => lc.assigned.has(j)
+    ? `var ${v} = ${params[j]};` : `const ${v} = ${params[j]};`);
+  const inner = pc
+    ? `        switch (pc) {\n`
+      + `${cases.map((c, i) => `            ${i} => {\n${zig_lines(c, 16)}\n            },`).join("\n")}\n`
+      + `            else => unreachable,\n        }`
+    : zig_lines(cases[0], 8);
+  const pcv = pc ? `\n    var pc: usize = ${lc.at};` : "";
+  const sig = params.map((p) => `${p}: Term`).join(", ");
+  return zig_region(fn, sig, params,
+    `${zig_lines(decls.join("\n"), 4)}${pcv}\n    while (true) {\n${inner}\n    }`);
+}
+
+// The entry contract, in the two shapes the `u32` exit code forces.
+//
+// A pure `main` answers a VALUE, and the wasm ABI can carry only a `u32`. A
+// word (`U32`, `Nat`, `F32`) and a `Char` are that value: the entry narrows
+// it and both the wasm host and the `.mjs` export see the same number. Every
+// other value — a constructor, a record, a `String` — is PRINTED by the entry
+// instead, exactly as the C and JS lanes print it, and the entry then answers
+// `Unit`, i.e. the exit code 0. `entry_word` is the first set, so
+// `entry_abi` is the second: the values whose exit code is a constant.
+function entry_word(book: Bend.Book): boolean {
+  const t = book.tlds.main;
+  const k = t?.$ === "Def" ? ty_adt(ty_wnf(t.T))?.k : null;
+  return k === "U32" || k === "Nat" || k === "F32" || k === "Char";
+}
+
+// A pure `main` is a `def main()` whose type is not an `IO` action and takes
+// no runtime argument — the same shape `main_pure` prints and the refusal
+// below names. `main` is absent from a book `main_pure` already rewrote.
+function entry_pure(book: Bend.Book): boolean {
+  const t = book.tlds.main;
+  return t?.$ === "Def" && io_type(book) === null
+    && Bend.tele_unbind(book, t.T).doms.length === 0;
+}
+
+function entry_abi(book: Bend.Book): boolean {
+  return entry_pure(book) && !entry_word(book);
+}
+
+// The printed half of `entry_abi`: `io_bytes` walks a `String` (and the entry
+// prints it as it stands), so only a value `io_bytes` cannot walk needs the
+// `main.show` walker `main_pure` builds.
+function entry_show(book: Bend.Book): boolean {
+  const t = book.tlds.main;
+  const k = t?.$ === "Def" ? ty_adt(ty_wnf(t.T))?.k : null;
+  return entry_abi(book) && k !== "String";
+}
+
+// zig_lib prints the runtime first, then every live def, then a wasm entry
+// that returns the main def's value as a u32. The runtime is read from its
+// file at emit time, so the output is one self-contained source file.
+//
+// The trampoline is reachability-scoped exactly as js_lib scopes it: a def is
+// wrapped in run_loop only when its tail calls transitively reach CLO_APPLY.
+// No blanket wrap: a def whose tail calls stay inside its cycle is a $pc loop,
+// and one that leaves it is an ordinary call. A closure application in a def
+// needs no wrapper either: zig_expr runs it to a value with `run_val`, so the
+// def still returns a Term and the trampoline is entered and left inside it.
+export function zig_lib(book0: Bend.Book): string {
+  FL = file_new(book0, "zig");
+  if (FL.tgt !== "zig") {
+    die("zig_lib must emit the zig target");
+  }
+  // A pure main whose value `io_bytes` cannot walk is printed by the
+  // `main.show` walker `main_pure` builds — the printer the C and JS lanes
+  // already use — so the `#|` text is the same on all three lanes instead of
+  // the `io_bytes on a value that is not a String` trap. `main_pure` returns
+  // its own book, so the emit below runs on that one.
+  const book = entry_show(book0) ? main_pure(book0) : book0;
+  FL = file_new(book, "zig");
+  file_book(["main"]);
+  ZIG_UID = 0;
+  ZIG_BLK = 0;
+  ZIG_SITE = 0;
+  ZIG_CLOS = [];
+  // Which defs' tail calls reach a closure application, so which of them need a
+  // `Step` body. Computed BEFORE any body is printed, because the answer decides
+  // the return type of the function being printed.
+  ZIG_JUMPS = zig_jump_defs();
+  const defs = done_defs(fun_runs).map(([k, def]) => zig_def(k, def))
+    .filter((d) => d !== "");
+  const clos = ZIG_CLOS.join("\n\n");
+  const main = name_id("bend_", "main");
+  const runtime = fs.readFileSync(new URL("./zig/runtime.zig", import.meta.url),
+    "utf8");
+  PROBES.length = 1;
+  // The entry contract: what `main` returns is DRIVEN when it is an IO action
+  // and PRINTED when it is a value the `u32` exit code cannot carry — the
+  // shape the C and JS lanes already have (`io_loop` / `io_run`, and the
+  // `main.show` printer `main_pure` builds). `bend_drive` is the runtime's
+  // `run_clo` applied to the entry continuation, and `io_print_term` is the
+  // same printer `IO.print` uses, so neither half is a second mechanism.
+  // A `main` that still takes runtime arguments has no entry value: the C and
+  // JS lanes refuse to print a function `main`, and calling `bend_main()` with
+  // no arguments was a Zig compile error (`expected 1 argument(s), found 0`).
+  // Name the shape here instead of emitting an entry that cannot build — and
+  // for a pure `main`, name it with the SAME words `main_pure` uses, because
+  // that is the refusal both other lanes give (`def main(n)` under a `law
+  // main: for n: Nat` is the shape the four `harness_cache_*` files have).
+  // An IO `main` with arguments is a shape no lane can run: the C entry calls
+  // `bend_main()` with no argument either, so it stays a named Zig refusal.
+  if (fun_of("main").live.length > 0) {
+    if (io_type(book) !== null) {
+      die("the zig target does not handle a main with arguments yet");
+    }
+    die("main's type " + Bend.term_show(Bend.term_lower(book.tlds.main.T))
+      + " cannot be printed (a function, a Type, an erased or dependent field)");
+  }
+  const drive = io_type(book) !== null
+    ? `bend_drive(${main}())` : `${main}()`;
+  // `Unit{}` is the unit VALUE, not a value with a printed form. A `check` that
+  // passes and an `IO.pure(Unit, Unit{})` both settle the entry on the
+  // CONSTRUCTOR (`zig_ctrn`), while `IO.print` answers the `.unit` scalar, and
+  // the C and JS lanes' `io_loop`/`io_run` never print an IO action's settled
+  // value at all. Printing the constructor instead reached `io_bytes` with a
+  // term that is not a String — the `io_bytes on a value that is not a String`
+  // trap on a program whose checks all passed.
+  const unit = zig_tag("Unit");
+  return `${runtime}\n${zig_eff_prelude()}\n// Program\n// =======\n\n${defs.join("\n\n")}\n\n${clos}${clos === "" ? "" : "\n\n"}`
+    + `// The entry: main's value, DRIVEN and PRINTED the way the C and JS\n`
+    + `// lanes do it, then narrowed to the u32 exit code the ABI returns.\n`
+    + `fn bend_entry_body() Term {\n`
+    + `    const v = ${drive};\n`
+    // A zero-field `Unit` constructor is the unit value, so it is answered as
+    // `.unit` and never handed to the printer.
+    + `    const u = switch (v) {\n`
+    + `        .ctr => |c| if (c.tag == ${unit} and c.flds.len == 0)\n`
+    + `            Term{ .unit = {} }\n`
+    + `        else\n`
+    + `            v,\n`
+    + `        else => v,\n`
+    + `    };\n`
+    + `    return switch (u) {\n`
+    // The three scalars the exit code can carry are answered as they are; the
+    // narrowing happens outside `zig_entry`, where only their payload is read.
+    + `        .u32, .nat, .unit => u,\n`
+    // Everything else is a value the exit code cannot carry, so it is PRINTED
+    // (the C and JS lanes print it too) and the entry answers `Unit`, which is
+    // the exit code 0. A value the printer cannot name is its own named
+    // fail-stop, never `ERR_ENTRY_VALUE` for something printable.
+    + `        else => io_print_term(u),\n`
+    + `    };\n}\n\n`
+    + `fn bend_entry() callconv(.c) u32 {\n`
+    + `    const v = zig_entry(bend_entry_body);\n`
+    + `    return switch (v) {\n`
+    + `        .u32 => |n| n,\n`
+    // A `u32` answer is the ABI's own width, and `Unit` is a `main` that
+    // answers nothing: both are exact, so `0` here is a real answer or a real
+    // success and never a stand-in for "I could not represent this".
+    + `        .unit => 0,\n`
+    // A Nat fits only up to 2^32-1. Past it the answer is a NAMED fail-stop,
+    // never a truncation: the low 32 bits are a plausible, wrong number
+    // (MB-12).
+    + `        .nat => |n| if (n <= std.math.maxInt(u32))\n`
+    + `            @as(u32, @intCast(n))\n`
+    + `        else\n`
+    + `            bend_fail(ERR_ENTRY_NAT),\n`
+    // `bend_entry_body` prints every other value and answers `Unit`, so this
+    // arm is a value the body could not carry — name it and stop, rather than
+    // answer `0`.
+    + `        else => bend_fail(ERR_ENTRY_VALUE),\n`
+    + `    };\n}\n\n`
+    + `comptime {\n    @export(&bend_entry, .{ .name = "main" });\n}\n\n`
+    // The NATIVE entry. `zig build-exe p.zig` with no host file has no
+    // `--export=main` and no `-fno-entry`: std.start looks for a `pub fn main`
+    // in the root module and calls it. This is the same `bend_entry` the wasm
+    // lane exports as "main", so both lanes run one entry body and print one
+    // value. std.start accepts a `u8` return, so the `u32` exit code is
+    // truncated to the byte an exit status carries — the kernel truncates a
+    // C `main`'s `int` the same way. A freestanding module has no start code,
+    // so this declaration is simply unused there.
+    + `pub fn main() u8 {\n    return @truncate(bend_entry());\n}\n`;
+}
+
 function host(A: HTerm | null, x: string, out: boolean): string {
   const k = ty_adt(A)?.k;
   return k === "Char" || k === "String" ? `str_${out ? "out" : "in"}(${x})`
@@ -3085,7 +4636,7 @@ function host(A: HTerm | null, x: string, out: boolean): string {
 
 // A module (the .bend loader, -o <out>.mjs) exports its own callable defs.
 export function js_lib(book: Bend.Book, mod = false): string {
-  FL = file_new(book, true);
+  FL = file_new(book, "js");
   const outs = !mod ? null : [...new Set(FL.book.order)].filter((k) => {
     const t = tld_of(k);
     return done_live(t) && !t.b && t.x === 0 && !k.includes(":")
@@ -3097,10 +4648,22 @@ export function js_lib(book: Bend.Book, mod = false): string {
   }
   const effs = [...FL.effs.values()]
     .map(([m, src]) => `(() => {\n${c_ids(src, m)}\n})();\n\n`).join("");
+  const abi = outs !== null && entry_abi(book);
   const lib = outs === null ? "" : `export default {\n${outs.map((k) => {
     const { live, lays } = fun_of(k);
     const ps = live.map((_, i) => "a" + i);
     const xs = live.map(([, , A], i) => host(A, ps[i], false));
+    // A pure `main` whose value the exit code cannot carry is printed by the
+    // entry and answered as the exit code 0, so the module's `main` answers 0
+    // too — that is the same value the wasm ABI's `main` returns for the same
+    // source. The `#|` text itself is the `.js` lane's, which prints through
+    // `main_pure`. Answering the raw value here (a `String`, a tuple object)
+    // made the wasm lane and the module lane disagree.
+    if (k === "main" && abi) {
+      return `  ${js_key(k)}run_lib((${ps}) => {\n`
+        + `    run_loop(${name_id("$", k)}(${xs}));\n    return 0;\n  }, ${
+          lays.length}),`;
+    }
     return `  ${js_key(k)}run_lib((${ps}) => ${host(tele_unbind(
       tld_of(k).T).ret, `run_loop(${name_id("$", k)}(${xs}))`, true)
     }, ${lays.length}),`;

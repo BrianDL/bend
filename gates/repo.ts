@@ -50,7 +50,7 @@ allow("bend2/comp.ts", 66000);
 allow("bend2/main.ts", 16000);
 allow("bend2/safe.ts", 24000);
 allow("bend2/bendtt.lean", 64000);
-allow(/^bend2\/effs\/[a-z0-9_]+\.(c|js)$/);
+allow(/^bend2\/effs\/[a-z0-9_]+\.(c|js|zig)$/);
 allow(/^bend2\/pack\/(\.gitignore|package\.json|tsconfig\.json|bun\.lock)$/);
 allow(/^bend2\/docs\/(BendRT|BendTT)\/(main\.typ|refs\.bib)$/);
 allow("bend2/docs/bend.sublime-syntax");

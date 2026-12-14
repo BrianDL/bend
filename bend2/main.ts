@@ -441,6 +441,8 @@ async function cli_emit(book: Bend.Book, out: string): Promise<void> {
     if (oos.length !== 0) {
       cli_say(2, "BendTT: out of scope, so not in " + out + ":\n" + oos.join(""));
     }
+  } else if (out.endsWith(".zig")) {
+    fs.writeFileSync(out, Comp.zig_lib(book));
   } else {
     const text = Comp.compile_book(book);
     const sigs = ["SIGINT", "SIGTERM", "SIGHUP"] as const;

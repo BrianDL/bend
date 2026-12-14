@@ -12,9 +12,11 @@ def main() -> IO(Unit):
     IO.print(U32.show(U32.pow(3, 4096n)))
     IO.print(U32.show(U32.pow(4294967295, 4095n)))
     IO.print(U32.show(U32.pow(123456789, 4095n)))
+    IO.print(U32.show(U32.pow(7, 1n)))
 #|1
 #|4077925001
 #|0
 #|1989099521
 #|4294967295
 #|1431689789
+#|7
