@@ -1,3 +1,27 @@
+- This is the zig-capable version of bend. For the official bend visit bendlang/bend.
+- The purpose of having zig as printer is making use of the advantages of zig, like direct wasm compilation and improved memory management. For other uses you should use the default c/js printers.
+- Although not vibe-coded, this zig printer was made with heavy support of text extrusion machines.
+- All the bend team code gets their own licence. The zig printer is AGPL-v3.
+
+## How to use
+Nothing extra is needed, if you can already run bend:
+
+```
+```bash
+git clone https://github.com/BrianDL/bend.git && cd bend
+bun install
+bun bend2/main.ts foo.bend -o foo.zig
+```
+
+and then you can use the generated zig as usual:
+
+```bash
+zig build-exe x.zig -OReleaseFast -femit-bin=x
+./x a b          # argv works: IO.args reads /proc/self/cmdline on Linux
+```
+
+========================================================
+
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="media/hero_dark.gif"><img src="media/hero.gif" width="560" alt="Bend: a fast language that blocks AI mistakes via proof"></picture></p>
 
 In the post-AGI economy, humans will eventually stop writing and reading code,
